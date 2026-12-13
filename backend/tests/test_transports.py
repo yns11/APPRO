@@ -248,7 +248,7 @@ def test_ev_return_and_one_off_truck(client):  # noqa: F811
     assert r.status_code == 201, r.text
     ev = r.json()["transports"][0]
     assert ev["transport_id"] == "EM0001EV" and ev["mode"] == "ev" and ev["orders"] == [] and ev["pinned"] is True and ev["mine"] is True
-    assert r.json()["csv"].split("\r\n")[1] == f"EM0001EV;PACKAGING;{ev['supplier_name']};29/09/2026;10:00:00;S-000599;R;;;B6 EST"   # EV : PACKAGING / the supplier
+    assert r.json()["csv"].split("\r\n")[1] == f"EM0001EV;{ev['supplier_name']};{ev['supplier_name']};29/09/2026;10:00:00;S-000599;R;;;B6 EST"   # EV : the supplier in both columns
     r = client.post("/api/transports/special", json={"kind": "ev", "supplier_id": "S-000517", "date": "2026-09-29", "time": "10:00", "docks": ["B6 EST"]})
     assert r.json()["transports"][0]["transport_id"] == "EM0002EV"
     # capacity 2 : a third truck at 10:00 on B6 EST is refused with 10:30 proposed, forced it passes, a fifth never
@@ -289,7 +289,7 @@ def test_ev_return_and_one_off_truck(client):  # noqa: F811
     keep = {k: v for k, v in me.items() if k not in ("updated_by", "updated_at", "articles", "article_count", "planners")}
     assert client.put("/api/reference/ref_suppliers/rows", json={"values": {**keep, "transport_mode": "Dachser"}}).status_code == 200
     ev2 = client.post("/api/transports/special", json={"kind": "ev", "supplier_id": "S-000186", "date": "2026-09-30", "time": "11:00", "docks": ["B15"]}).json()
-    assert ev2["csv"].split("\r\n")[1].split(";")[1:3] == ["PACKAGING", "Dachser"]
+    assert ev2["csv"].split("\r\n")[1].split(";")[1:3] == [ev2["transports"][0]["supplier_name"], "Dachser"]
     assert client.put("/api/reference/ref_suppliers/rows", json={"values": {**keep, "transport_mode": "Messagerie"}}).status_code == 200
     assert client.get(f"/api/transports/{ev2['transports'][0]['transport_id']}/atr.csv").text.lstrip("\ufeff").split("\r\n")[1] == ""
     assert client.put("/api/reference/ref_suppliers/rows", json={"values": {**keep, "transport_mode": "Fournisseur"}}).status_code == 200

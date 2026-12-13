@@ -436,7 +436,7 @@ en local. Chaque écriture est journalisée avec l'utilisateur.
 | `app_counters` | compteurs incrémentaux nommés (`transport` → dernier numéro de famille EM attribué, `transport_ev` → dernier retour EV), lus avec `FOR UPDATE` ; remis à zéro le 05/11/2026 (deux fois : avant et après la saisie des plages habituelles) | name |
 | `app_actions` | annuler / rétablir : un geste utilisateur (horodatage, utilisateur, type, libellé, article, groupe), les lignes touchées avec leur état avant / après (JSON), annulable ou non, état `applied` / `undone` / `discarded`, qui l'a annulée ou rétablie et quand ; purge après 7 jours | id |
 | `erp_purchase_orders`, `erp_receipts`, `erp_consumption_actual`, `erp_desadv`, `erp_prices`, `erp_stock_snapshot` | **miroir des faits ERP** (§ 2), écrit par le job de synchronisation (rôle `APPRO_SYNC_ROLE`) | clé de la table |
-| `erp_sync_log` | par table miroir : nombre de lignes, horodatage, source, identifiant d'exécution (`/api/health`, `GET /api/data/sync` : âge de chaque table, état *en retard* au-delà de deux heures, bandeau dans l'application) | table_name |
+| `erp_sync_log` | par table miroir : nombre de lignes, horodatage, source, identifiant d'exécution, **empreinte du contenu** (`content_hash` : le job laisse telle quelle une table dont la source n'a pas bougé, l'application ne recharge une table miroir que quand cette empreinte change) (`/api/health`, `GET /api/data/sync` : âge de chaque table, état *en retard* au-delà de deux heures, bandeau dans l'application) | table_name |
 
 Volumétrie : quelques milliers de lignes par table ; le miroir des commandes suit la source (dizaines de
 milliers de lignes au plus), remplacé à chaque exécution.

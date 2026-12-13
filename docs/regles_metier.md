@@ -19,6 +19,16 @@ se lit.
   **rien n'existe avant** pour le moteur (aucun historique reconstitué, aucun mouvement antérieur, un
   ajustement daté avant corrige simplement le stock initial). Sans aucune ligne de stock, le point zéro est
   aujourd'hui avec des stocks nuls.
+* **Recalage du point zéro** (13/12/2026) : le moteur rejoue chaque jour depuis le point zéro ; sa fenêtre s'allonge
+  donc d'un jour par jour. Une fois par an, à l'inventaire, un administrateur importe le **stock compté à sa
+  date** dans le Référentiel › Stock de référence, en mode « remplacer ». Quand la date avance, l'application
+  **archive les ajustements datés jusqu'à cette date** : ils corrigeaient l'ancien stock de référence et le stock
+  compté les intègre déjà ; laissés en place ils seraient ajoutés une seconde fois (tout ajustement daté au plus
+  tard au point zéro s'ajoute au stock de référence). Chaque ajustement archivé est écrit dans le journal d'audit
+  (action `archive`, avec sa date, sa quantité et son commentaire) et le rapport d'import en donne le nombre. Après
+  un recalage, le tableau d'approvisionnement, la fiche article (courbe de stock, comparaison au stock ERP), la
+  feuille PDP et l'adhérence repartent de la nouvelle date ; l'OTD, les délais observés, les transports et le journal
+  ne changent pas. Réimporter un stock à la même date n'archive rien.
 * **Aujourd'hui (`as_of`)** : la date du jour du serveur ; `APPRO_AS_OF` ou la règle globale `as_of` ne
   servent qu'à simuler un autre jour (démonstration, tests) et ne peuvent pas précéder le point zéro.
   Le **passé** = les jours du point zéro (exclu) à aujourd'hui (exclu) : besoin consommé sur la production
@@ -585,15 +595,13 @@ transporteurs sont prévenus par le système de transport (ATR) à partir du fic
 - **Fichier pour l'outil de transport (ATR)** : CSV `;`, en-tête `ID TRANSPORT;FOURNISSEUR;TRANSPORTEUR;DATE;HEURE;
   CODE FOURNISSEUR;FLUX;CHAMP1;CHAMP2;QUAIS`, **une ligne par transport et par quai de l'aller** (tous les autres champs
   répétés), date `jj/mm/aaaa`, heure `hh:mm:ss`, flux toujours `R`, **aucune ligne pour le retour d'une navette**.
-  ATR affiche la colonne FOURNISSEUR comme « Route » dans le mail qu'il envoie au contact transport, et retrouve ce
-  contact par CODE FOURNISSEUR ; les deux colonnes FOURNISSEUR / TRANSPORTEUR portent donc, selon le camion :
-  **navette MAF** `NAVETTE HAMBACH` / `TRANSCO` ; **retour EV** `PACKAGING` / le fournisseur (son transporteur si son
-  mode est un transporteur) ; **camion ponctuel** le fournisseur / le fournisseur (ou son transporteur) ; **camion
-  d'un fournisseur livré par un transporteur** le fournisseur / le transporteur ; **camion d'un fournisseur qui
-  livre lui-même** ses numéros de commande puis ses quais, `CO-000001 | B15 | B6 EST` (plusieurs commandes séparées
-  par une virgule) / le fournisseur, qui lit ainsi ses commandes et ses quais dans le mail au lieu de son propre nom ;
-  un transporteur saisi à la main sur un retour EV ou un camion ponctuel l'emporte. Un fournisseur en **Messagerie**
-  n'a jamais de ligne. CODE FOURNISSEUR reste le code du fournisseur (`NAVETTE HAMBACH` pour une navette).
+  ATR retrouve le contact transport par CODE FOURNISSEUR. Depuis le 13/12/2026 la colonne **FOURNISSEUR porte le
+  nom du fournisseur** pour tout camion d'un fournisseur (ses camions, un retour EV, un camion ponctuel) : plus de
+  numéros de commande et de quais, plus de `PACKAGING`. Colonnes FOURNISSEUR / TRANSPORTEUR selon le camion :
+  **navette MAF** `NAVETTE HAMBACH` / `TRANSCO` (une navette emporte plusieurs fournisseurs) ; **tout autre camion**
+  le fournisseur / son transporteur (celui saisi sur le camion, sinon celui de son mode de transport), à défaut le
+  fournisseur lui-même. Un fournisseur en **Messagerie** n'a jamais de ligne. CODE FOURNISSEUR reste le code du
+  fournisseur (`NAVETTE HAMBACH` pour une navette).
   *CSV ATR de ce camion* dans le menu ; dans l'en-tête, **deux fichiers** : le **CSV du carnet** (les transports
   prévus datés d'aujourd'hui ou plus tard des fournisseurs du carnet affiché, **sans les navettes MAF** :
   `GET /api/transports/atr.csv?planner=`, chaque approvisionneur charge son fichier dans ATR quand ses camions sont

@@ -287,7 +287,13 @@ du SDK.
 Le job du bundle est planifié **toutes les heures à H:20**, tous les jours (`0 20 * * * ?`, Europe/Paris),
 après le job amont qui reconstruit les tables EDI à H:00. La planification est active dans **toutes les
 cibles**, `dev` compris (`schedule_pause_status: UNPAUSED`) ; pour la suspendre sur une cible, passer la
-variable à `PAUSED` puis redéployer. Vérifier avant de conclure qu'un job « ne tourne pas » :
+variable à `PAUSED` puis redéployer. Depuis le 13/12/2026 le job **ne réécrit que les tables dont le contenu source
+a changé** : Spark calcule une empreinte du résultat de chaque requête (nombre de lignes et somme des `xxhash64` des
+lignes), comparée à celle de la dernière copie (`erp_sync_log.content_hash`) ; une table inchangée garde ses lignes,
+seule l'heure du contrôle est mise à jour, et la version des données de l'application n'est incrémentée que si une
+table a été écrite (le journal du job dit « contenu inchangé » ou « Aucune table modifiée »). La colonne
+`content_hash` est créée par l'application à son démarrage : déployer l'application avant de relancer le job, sinon
+celui-ci copie tout comme avant. Vérifier avant de conclure qu'un job « ne tourne pas » :
 
 ```bash
 databricks bundle validate -t prod -o json --profile PROD | jq '.resources.jobs.appro_sync_erp.schedule'
@@ -404,6 +410,7 @@ référentiel et les saisies.
 | Le cockpit est vide | référentiel non chargé | § 4 (`reference_rows` dans `/api/health`) |
 | Ferme / Reçu vides alors que le job est vert | `planner` des articles ne correspond à aucun périmètre, ou identifiants article différents entre référentiel et ERP | comparer `article_id` du référentiel et `Article` de `commandes_edi` |
 | Interface absente, `/api/docs` répond | frontend non compilé avant le déploiement | `scripts/deploy.sh` (recompile) |
+| L'application est lente | une route recalcule ou relit plus qu'attendu | `/api/health` › `timings` : médiane et 95e centile par route, nombre d'appels lents ; onglet Réseau du navigateur : en-tête `Server-Timing` de chaque réponse (durée serveur, nombre de requêtes SQL) ; journal de l'App : lignes « Requête lente » au-delà de `APPRO_SLOW_REQUEST_MS` (2 000 ms) ; `cache.dataset_builds` doit rester stable entre deux synchronisations ; `python scripts/perf_aged_bench.py` sur un jeu vieilli (`docs/revue_performance.md`) |
 | Job « Scheduled — Paused » | variable `schedule_pause_status` à `PAUSED` sur la cible | § 5.3 |
 | `Invalid update mask … forward_user_access_token` au `apps deploy` | CLI 1.14.1 | passer en 1.15+ |
 | `unknown field: postgres` au `bundle validate` | CLI antérieure à 0.294 | mettre la CLI à jour |

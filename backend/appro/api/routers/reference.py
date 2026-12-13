@@ -6,6 +6,7 @@ import dataclasses
 import datetime as dt
 import re
 from typing import Any
+from urllib.parse import quote
 
 import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 from ... import __version__
 from ...data import reference
 from ...data.schemas import REFERENCE_TABLES, SCHEDULE_DAYS, TABLES, normalise_hour, schedule_of
-from ...data.store import REF_MODELS, ParamOverride, audit
+from ...data.store import REF_MODELS, AppAdjustment, ParamOverride, audit
 from ...engine.models import DatasetError, EngineParams
 from ...engine.runner import resolve_as_of, resolve_init_date
 from ...services import actions, mrp_service, validation
@@ -104,6 +105,26 @@ def _check_stock_dates(session: Session, rows: list[dict], replace: bool) -> Non
     today = dt.date.today()
     if any(d > today for d in dates):
         raise HTTPException(422, f"La date d'initialisation du stock ne peut pas être postérieure à aujourd'hui ({today.isoformat()}).")
+
+
+def _rebase_point_zero(session: Session, user: str, previous: dt.date) -> list[str]:
+    """**Recalage du point zéro** : the reference stock has just been replaced by a stock counted at a **later** date.
+    The adjustments dated up to that date corrected the old reference stock, and the engine adds every adjustment
+    dated on or before the point zero to the reference stock : left in place they would be counted a second time
+    in a stock that already holds them.  They are archived : deleted, each one written to the audit journal with its
+    values.  Returns the lines of the import report."""
+    session.flush()
+    new = session.scalar(select(func.max(REF_MODELS["fct_stock"].snapshot_date)))
+    if new is None or new <= previous:
+        return []
+    rows = session.scalars(select(AppAdjustment).where(AppAdjustment.date <= new).order_by(AppAdjustment.article_id, AppAdjustment.date)).all()
+    for r in rows:
+        audit(session, user, "archive", "adjustment", r.id, r.article_id,
+              {"date": r.date.isoformat(), "expression": r.expression, "qty": r.qty, "note": r.note,
+               "reason": f"recalage du point zéro du {previous.isoformat()} au {new.isoformat()}"})
+        session.delete(r)
+    return [f"Point zéro recalé du {previous:%d/%m/%Y} au {new:%d/%m/%Y} : {len(rows)} ajustement(s) daté(s) jusqu'au {new:%d/%m/%Y} "
+            "archivé(s) dans le journal (le stock chargé les intègre déjà). Le tableau, la fiche article et la feuille PDP repartent de cette date."]
 
 
 def _check_rows(session: Session, name: str, rows: list[dict], replace: bool) -> None:
@@ -342,7 +363,7 @@ def template(name: str, filled: bool = False, session: Session = Depends(session
     content = reference.template_workbook(name, reference.rows_out(session, name) if filled else None)
     fn = f"{'export' if filled else 'modele'}_{name}_{dt.date.today().isoformat()}.xlsx"
     return Response(content, media_type=XLSX, headers={"Content-Disposition": f'attachment; filename="{fn}"',
-                                                       "X-Table-Label": t.label})
+                                                       "X-Table-Label": quote(t.label)})     # header values are ASCII
 
 
 @router.post("/reference/{name}/import", response_model=S.ImportReport, status_code=201)
@@ -370,18 +391,22 @@ async def import_table(name: str, response: Response, file: UploadFile = File(..
         _check_stock_dates(session, df.to_dict("records"), replace=(mode == "replace"))
     _check_rows(session, name, df.to_dict("records"), replace=(mode == "replace"))
     rec = actions.Recorder(session, user)
+    ignored = len(notes)
+    previous_zero = session.scalar(select(func.max(REF_MODELS["fct_stock"].snapshot_date))) if name == "fct_stock" and mode == "replace" else None
     try:
         n = reference.replace_all(session, name, df, user) if mode == "replace" else reference.merge_all(session, name, df, user, rec)
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, f"Ligne invalide : {exc}")
+    if previous_zero is not None:
+        notes = _rebase_point_zero(session, user, previous_zero) + notes      # first : the screen shows the first notes
     audit(session, user, "import", name, file.filename or "", None, {"rows": n, "mode": mode})
     if mode == "replace":
         actions.record_fixed(session, user, "import", f"{t.label} : table remplacée par un fichier ({n} lignes)", response=response)
     else:
         rec.done("import", f"{t.label} : import par fusion ({n} lignes)", None, response)
     ctx.commit(session)
-    return S.ImportReport(created=n, ignored=len(notes), notes=notes)
+    return S.ImportReport(created=n, ignored=ignored, notes=notes)
 
 
 # --- typed views used by the screens
