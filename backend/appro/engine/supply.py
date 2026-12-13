@@ -311,12 +311,14 @@ def lane_totals(lanes: list[Lane], key: str, n: int = 0) -> np.ndarray:
     return out
 
 
-def blocked_days(flags: list[CellFlag] | None, article_id: str) -> dict[str | None, set[dt.date]]:
+def blocked_days(flags: list[CellFlag] | None, article_id: str, since: dt.date | None = None) -> dict[str | None, set[dt.date]]:
     """Days where no CBN proposal may be placed, per supplier : each refused proposal blocks its own
     day only (the need moves to the next delivery day of the supplier).  A refusal without supplier
-    (key ``None``) applies to every supplier."""
+    (key ``None``) applies to every supplier.  ``since`` (today) leaves out the refusals dated before it : they
+    have expired, no proposal is ever placed in the past, and keeping them made the engine compute the
+    proposals of the article twice for ever."""
     out: dict[str | None, set[dt.date]] = {}
     for f in flags or ():
-        if f.kind == "proposal_refused" and f.article_id == article_id:
+        if f.kind == "proposal_refused" and f.article_id == article_id and (since is None or f.date >= since):
             out.setdefault(f.supplier_id or None, set()).add(f.date)
     return out

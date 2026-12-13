@@ -80,7 +80,7 @@ def article_ref(ar: ArticleResult) -> S.ArticleRef:
 
 
 def sparkline(ar: ArticleResult, points: int = 18) -> list[float]:
-    i0 = ar.dates.index(ar.as_of)
+    i0 = (ar.as_of - ar.dates[0]).days
     n = len(ar.dates) - i0
     step = max(1, n // points)
     return [round(ar.stock_plan[i], 1) for i in range(i0, len(ar.dates), step)][:points]
@@ -161,7 +161,7 @@ def weekly_supply_demand(result: MrpResult, weeks: int = 12) -> list[dict[str, A
     if not arts:
         return []
     ref = arts[0]
-    i0 = ref.dates.index(result.as_of)
+    i0 = (result.as_of - ref.dates[0]).days
     buckets: dict[str, dict[str, Any]] = {}
     for i in range(i0, len(ref.dates)):
         wk = iso_week_label(ref.dates[i])
@@ -194,7 +194,7 @@ def weekly_stock_value(result: MrpResult, weeks: int = 52) -> list[S.WeeklyStock
     if not arts:
         return []
     ref = arts[0]
-    i0 = ref.dates.index(result.as_of)
+    i0 = (result.as_of - ref.dates[0]).days
     last_of_week: dict[str, int] = {}
     for i in range(i0, len(ref.dates)):
         wk = iso_week_label(ref.dates[i])
@@ -504,7 +504,7 @@ def delivery_plan(ar: ArticleResult, as_of: dt.date, supplier_names: dict[str, s
     """The *Plan* row as an ERP delivery schedule, **one line per supplier and ISO week** from the
     reference day: everything the Plan row shows (typed cells, firm ERP orders taken over, CBN
     proposals) added up over the week ; delivery window = Monday → Sunday of the week."""
-    i0 = ar.dates.index(as_of)
+    i0 = (as_of - ar.dates[0]).days
     rows: dict[tuple[str | None, dt.date], dict[str, Any]] = {}
     for l in ar.lanes:
         plan, cbn = np.asarray(l.plan), np.asarray(l.supply_proposed)

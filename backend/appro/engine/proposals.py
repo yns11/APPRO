@@ -98,6 +98,7 @@ class _Link:
     week_of: list[str]
     closed: frozenset[dt.date] = frozenset()     # supplier / carrier / dock closures : no delivery those days
     _plan_week: dict[str, float] | None = None
+    _week_days: dict[str, list[int]] | None = None
 
     def plan_week(self, wk: str) -> float:
         if self._plan_week is None:
@@ -109,7 +110,12 @@ class _Link:
         return self._plan_week.get(wk, 0.0)
 
     def proposed_week(self, wk: str) -> float:
-        return float(sum(float(self.proposed[i]) for i, w in enumerate(self.week_of) if w == wk and self.proposed[i]))
+        if self._week_days is None:          # day indexes of each ISO week, once : this runs inside the day-by-day loops
+            acc: dict[str, list[int]] = {}
+            for i, w in enumerate(self.week_of):
+                acc.setdefault(w, []).append(i)
+            self._week_days = acc
+        return float(sum(float(self.proposed[i]) for i in self._week_days.get(wk, ()) if self.proposed[i]))
 
     def room(self, j: int) -> tuple[float, str]:
         """Quantity the day ``j`` can still receive (multiple of the pack) and the binding cap."""

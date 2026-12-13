@@ -225,7 +225,7 @@ def run_mrp(dataset: Dataset, params: EngineParams | None = None,
         target = target_stock(demand, article, index, calendar)
 
         # ---- proposals (always computed, always part of the plan stock)
-        blocked = blocked_days(flags_by_article.get(aid), aid)
+        blocked = blocked_days(flags_by_article.get(aid), aid, since=as_of)
         lane_plan = {l.supplier_id: l.plan for l in lanes}
         proposals, supply_proposed, _, cap_shortfalls = generate_proposals(
             article, sourcing_by_article.get(aid, []), suppliers, plan_proj.net, demand, target,

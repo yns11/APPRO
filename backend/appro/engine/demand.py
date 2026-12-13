@@ -114,11 +114,10 @@ def explode_demand(program_daily: dict[str, np.ndarray], bom: list[BomLine], ind
         factor = line.qty_per * (1.0 + (line.scrap_pct or 0.0) / 100.0)
         contrib = prod * factor
         if line.valid_from or line.valid_to:
-            valid = np.ones(index.n, dtype=bool)
-            for i, day in enumerate(index.dates):
-                if (line.valid_from and day < line.valid_from) or (line.valid_to and day > line.valid_to):
-                    valid[i] = False
-            contrib = contrib * valid
+            days = np.arange(index.n)
+            first = (line.valid_from - index.start).days if line.valid_from else 0
+            last = (line.valid_to - index.start).days if line.valid_to else index.n - 1
+            contrib = contrib * ((days >= first) & (days <= last))
         demand[line.article_id] = demand[line.article_id] + contrib
     return dict(demand)
 

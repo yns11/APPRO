@@ -52,15 +52,12 @@ class Projection:
 def shortage_running_sum(stock: np.ndarray, shortage: np.ndarray) -> np.ndarray:
     """Cumulated unserved demand shown in the stock cells : it grows while the stock stays at zero
     and resets as soon as a day ends with a positive stock."""
-    out = np.zeros(len(stock))
-    acc = 0.0
-    for i in range(len(stock)):
-        if shortage[i] > 1e-9:
-            acc += float(shortage[i])
-        elif stock[i] > 1e-9:
-            acc = 0.0
-        out[i] = acc
-    return out
+    # vectorised : the running sum of the shortages, minus its value at the last reset (a day without shortage that
+    # ends with a positive stock) ; this function runs some sixty times per article, over the whole window
+    hit = shortage > 1e-9
+    cum = np.cumsum(np.where(hit, shortage, 0.0))
+    reset = ~hit & (stock > 1e-9)
+    return cum - np.maximum.accumulate(np.where(reset, cum, 0.0))
 
 
 def project_stock(stock_start: float, supply: np.ndarray, adjustments: np.ndarray, demand: np.ndarray,

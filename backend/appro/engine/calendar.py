@@ -96,13 +96,7 @@ class WorkCalendar:
         """Number of working days in ``(start, end]`` (negative when ``end < start``)."""
         if end < start:
             return -self.working_days_between(end, start)
-        n = 0
-        d = start
-        while d < end:
-            d += dt.timedelta(days=1)
-            if self.is_working_day(d):
-                n += 1
-        return n
+        return _working_days_between(self, start, end)
 
     def open_days_in_week(self, monday: dt.date) -> list[dt.date]:
         return [monday + dt.timedelta(days=i) for i in range(7) if self.is_working_day(monday + dt.timedelta(days=i))]
@@ -118,6 +112,18 @@ def _add_working_days(cal: WorkCalendar, day: dt.date, n: int) -> dt.date:
         if cal.is_working_day(d):
             remaining -= 1
     return d
+
+
+@lru_cache(maxsize=100_000)
+def _working_days_between(cal: WorkCalendar, start: dt.date, end: dt.date) -> int:
+    """Memoised : the exception queue and the OTD ask the same pairs for every line, some of them years apart."""
+    n = 0
+    d = start
+    while d < end:
+        d += dt.timedelta(days=1)
+        if cal.is_working_day(d):
+            n += 1
+    return n
 
 
 @lru_cache(maxsize=64)
