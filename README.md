@@ -48,7 +48,7 @@ bundle, guide à jour, correctifs de l'audit). Lint : `ruff check backend script
 `npm run e2e` (Playwright, serveur temporaire : droits, fuseau, brouillon et conflit du PDP, clavier de la grille,
 espace fournisseur). **Contrôle de livraison** en une commande : `scripts/check.sh` (ruff, pytest, lint, build ;
 `APPRO_CHECK_E2E=1` ajoute le parcours) : chaque exécution ajoute un relevé horodaté au commit dans
-`docs/validation.log`. Mesures de performance : `python scripts/bench.py` ([`docs/performance.md`](docs/performance.md)). Revue du 13/12/2026 sur le vieillissement de l'application (causes mesurées, plan d'actions) : [`docs/revue_performance.md`](docs/revue_performance.md), reproductible avec `scripts/perf_aged_data.py` et `scripts/perf_aged_bench.py`.
+`docs/validation.log`. Mesures de performance : `python scripts/bench.py` ([`docs/performance.md`](docs/performance.md)). Revue du 13/12/2026 sur le vieillissement de l'application (causes mesurées, plan d'actions, mise en œuvre et mesures après correction) : [`docs/revue_performance.md`](docs/revue_performance.md), reproductible avec `scripts/perf_aged_data.py` et `scripts/perf_aged_bench.py`.
 La CI GitHub Actions est en lancement manuel.
 
 ## Déploiement Databricks

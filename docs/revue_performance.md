@@ -2,7 +2,8 @@
 
 Revue du 13/12/2026, sur le commit `1783ada`. Tout le code a été relu (backend, job de synchronisation, client) ; les
 causes ont ensuite été **mesurées** sur des jeux de données fabriqués pour représenter le premier jour et le troisième
-mois d'utilisation. Aucun correctif n'est appliqué par cette revue : elle propose, chiffre et classe les actions.
+mois d'utilisation. Les §§ 1 à 7 sont la revue telle qu'elle a été rendue (constats, mesures, plan) ; le **§ 8 dit ce
+qui a été fait** le même jour, action par action, avec les mesures après correction.
 
 ## 1. Ce qu'il faut retenir
 
@@ -405,3 +406,85 @@ observés, les transports et le journal ne changent pas. Le point de reprise aut
 1.1, 1.3, 1.4, 1.6, 1.8, 1.11, puis le reste du lot 1 ; lot 2 réduit à 2.2, 2.4, 2.5 et 2.6 ; lot 3 à rejuger après
 mesure (le recalcul complet du référentiel tomberait sous la seconde) ; 4.1 remplacé par le recalage annuel
 ci-dessus.
+
+## 8. Mise en œuvre (13/12/2026)
+
+Chaque étape a été vérifiée de deux façons : les tests (189, dont 22 nouveaux dans `backend/tests/test_performance.py`,
+un par action), et un **enregistrement de 285 réponses de l'API** (lectures, écritures, annulations, sur le jeu calibré
+du § 7) pris avant toute modification puis rejoué après chaque étape : réponses identiques, hors les deux changements
+voulus (snapshots ERP de la page du tableau, CSV transport).
+
+### Mesures après correction
+
+Jeu calibré sur les volumes réels (176 articles, 204 000 lignes de faits, point zéro à 92 jours, tables applicatives
+vieillies), machine de développement, base locale :
+
+| Route | Avant | Après |
+|---|---:|---:|
+| `/api/config` | 676 ms | 7 ms |
+| Tableau de bord, cache froid | 1 076 ms | 301 ms |
+| Tableau d'approvisionnement, page de 20 | 967 ms | 36 ms |
+| Fiche article jamais ouverte | 1 385 ms | 43 ms |
+| Fiche article déjà ouverte | 880 ms | 11 ms |
+| Flux du jour | 550 ms | 57 ms |
+| File d'exceptions | 601 ms | 30 ms |
+| Planning transport | 684 ms | 28 ms |
+| **Saisie d'une cellule + relecture du tableau** | **2 661 ms** | **128 ms** |
+| Moteur, par article | 8,2 ms | 5,5 ms |
+| Journal des actions, 600 actions sur 7 jours | 607 requêtes SQL | 7 |
+| Page du tableau sur le réseau | 1 226 ko | 981 ko avant compression, dix fois moins une fois compressée (883 → 72 ko mesurés sur le jeu de démonstration) |
+
+Sur le jeu C (400 articles, un million de lignes) : saisie + relecture 6 712 → 155 ms, tableau 2 195 → 40 ms.
+Dans le navigateur, une cellule saisie dans le tableau déclenche **6 requêtes au lieu de 11** (l'écriture, le journal,
+la page du tableau et ses trois listes de saisies ; plus `/api/config`, la synchronisation, le périmètre, le
+calendrier ni le second appel du journal).
+
+Ce qui reste proportionnel au volume : la **reconstruction du jeu de données** (0,6 s pour 204 000 lignes), faite une
+fois par changement réel des données ERP ou du référentiel, en arrière-plan ; et la relecture du miroir quand le job
+l'a réécrit.
+
+### Ce qui a été fait
+
+| # | Action | État |
+|---|---|---|
+| 1.1 | Jeu de données construit une fois par état des tables lues (`AppContext.dataset`), toutes les routes passent par lui | fait |
+| 1.2 | Vue par périmètre du jeu complet, index par article pour la fiche article (`assembler.perimeter_view`) | fait |
+| 1.3 | `shortage_running_sum` vectorisée | fait |
+| 1.4 | Refus expirés hors du second passage des propositions | fait |
+| 1.5 | Marques des camions lues pour les articles affichés, deux colonnes | fait |
+| 1.6 | Journal : lignes lues par nature, conflits des seules actions listées, purge groupée hors des lectures | fait |
+| 1.7 | Saisies chargées pour les articles du périmètre ; cellules de plan expirées non lues ; listes du navigateur filtrées par articles et par date | fait |
+| 1.8 | Compression gzip des réponses | fait |
+| 1.9 | Page du tableau : snapshots ERP de la fenêtre affichée | fait ; les propositions gardent tous leurs champs (la fiche article et le tableau partagent le même composant, la compression rend le gain marginal) |
+| 1.10 | Droits résolus une fois par requête, hors de la boucle d'événements, gardés par utilisateur | fait |
+| 1.11 | Navigateur : invalidation limitée aux requêtes concernées, une fois par rafale ; `staleTime` de 15 s ; une requête pour une colonne semaine | fait |
+| 2.1 | Filtrer le job sur les articles du référentiel | retirée au § 7 (85 % des lignes sont déjà utiles) |
+| 2.2 | Job : empreinte du contenu, table inchangée laissée telle quelle, version incrémentée seulement si une table est écrite | fait (job et notebook) ; pas d'ajout incrémental des snapshots, l'empreinte suffit |
+| 2.3 | `TRUNCATE` à la place de `DELETE` | retirée au § 7 (aucune ligne morte) |
+| 2.4 | Miroir relu quand le job l'a réécrit, un seul chargement à la fois ; défaut de fraîcheur du § 4.3 corrigé | fait ; `coerce` non vectorisé : il ne tourne plus qu'à un changement réel des données, le risque d'un écart de conversion ne valait pas le gain |
+| 2.5 | Préchauffage du jeu de données en arrière-plan après chaque changement | fait (`APPRO_PREWARM`) ; **planification du job inchangée** : avec 2.2 une exécution sans changement ne coûte plus rien à l'application, et restreindre les heures priverait les utilisateurs du soir et du week-end de données fraîches |
+| 2.6 | OTD adressé par l'état des tables qu'il lit | fait |
+| 3.1 | Un résultat par article, adressé par l'empreinte de ses entrées | fait (`mrp_service.article_keys`) |
+| 3.2 | Invalidation séparée par nature de donnée | fait autrement : plus de compteurs séparés à tenir, chaque cache est adressé par le contenu de ce qu'il lit (empreinte des tables de référence, génération des tables de faits, saisies de l'article) |
+| 3.3 | Nombre de processus | inchangé (`APPRO_WORKERS=2`) : à juger sur la mémoire réelle de l'application, `/api/health` donne maintenant les temps par route |
+| 4.1 | Recalage annuel du point zéro, avec archivage des ajustements antérieurs | fait (`docs/regles_metier.md` § 1) |
+| 4.2 | Rétention du journal d'audit (`APPRO_AUDIT_RETENTION_DAYS`, 400 jours) ; index des lignes de PDP par semaine ; statistiques des versions en une requête | fait ; les versions de PDP restent des copies complètes (le plan effectif des semaines passées lit « la version connue ce lundi-là ») ; flux, recherche et espace fournisseur gardent leur historique complet (le bouton *Tout afficher* et les filtres de dates en dépendent), compressé |
+| 4.3 | Durée et requêtes SQL de chaque appel (`Server-Timing`), appels lents journalisés, centiles par route dans `/api/health` | fait ; le banc `scripts/perf_aged_bench.py` reste à lancer à la main (plusieurs minutes), il n'est pas ajouté à `scripts/check.sh` |
+| 5.1 | Moteur : semaines indexées pour les plafonds, validité de nomenclature vectorisée, jours ouvrés mémorisés, position d'aujourd'hui sans recherche | fait ; `apply_profile` inchangé (une boucle par semaine, hors des points chauds mesurés) |
+| 5.2 | Client : infobulles indexées par colonne, filtre article de la page Performance temporisé | fait ; table du tableau de bord non virtualisée et compteurs de la liste Fournisseurs inchangés (180 lignes, et le calcul qu'ils lisent est désormais en cache) |
+| 5.3 | Référentiel : comptage par `count(*)` | fait ; contrôles d'une ligne et import en bloc inchangés (écritures rares) |
+
+### À savoir avant de déployer
+
+1. **Déployer l'application avant de relancer le job** : c'est elle qui crée la colonne `erp_sync_log.content_hash` et
+   l'index des lignes de PDP à son démarrage. Un job lancé avant copie tout, comme aujourd'hui.
+2. **Premier passage du job après déploiement** : toutes les tables sont copiées une fois (aucune empreinte encore
+   connue) ; les passages suivants ne copient que ce qui a changé.
+3. **Mémoire** : chaque processus garde le jeu de données complet en objets, en plus des tables : 18 Mo mesurés pour
+   204 000 lignes de faits (une variante avec les jours fériés de la configuration, une sans).
+4. **Fraîcheur dans le navigateur** : une page revisitée dans les 15 secondes réutilise sa dernière réponse ; une
+   écriture de l'utilisateur rafraîchit toujours ce qu'elle touche.
+5. **Recalage du point zéro** : le remplacement du stock de référence par un stock daté plus tard archive maintenant
+   les ajustements antérieurs ; le message de confirmation de l'import le rappelle.
+6. **Somme courante du manque** : identique à l'unité près ; sur des quantités décimales, une somme reprise après un
+   retour du stock au-dessus de zéro peut différer au-delà de la neuvième décimale.

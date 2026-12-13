@@ -40,6 +40,15 @@ rapport 170 ms sur 19 000 lignes. La fiche fournisseur × mois (`/otd/sheet`) et
 lignes en cache : quelques millisecondes pour la fiche, le PDF portefeuille dépend du nombre de fournisseurs (une
 page chacun).
 
+## Relevé du 13/12/2026 : après la revue de performance
+
+La revue `docs/revue_performance.md` a mesuré le vieillissement de l'application sur des jeux fabriqués
+(`scripts/perf_aged_data.py`, `scripts/perf_aged_bench.py`) puis ses corrections. Sur un jeu calibré sur la production
+(176 articles, 204 000 lignes de faits, point zéro à 92 jours) : tableau d'approvisionnement 967 → 36 ms, fiche article
+880 → 11 ms, saisie d'une cellule + relecture 2 661 → 128 ms. Le jeu de données n'est plus reconstruit à chaque
+requête, un résultat est gardé par article, et `/api/health` donne la médiane et le 95e centile de chaque route.
+Les constats de la section suivante (« chaque écriture invalide tout le cache ») décrivent l'état d'avant.
+
 ## Ce que les chiffres disent
 
 * Le **moteur** coûte ~11 ms par article sur 400 jours : 500 articles ≈ 5 s à froid, servis ensuite depuis le
