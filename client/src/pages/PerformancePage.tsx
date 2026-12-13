@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CalendarRange, CheckCircle2, FileText, Gauge, Layers, Lock, PackageCheck, Timer, Truck, Wand2 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -55,6 +55,12 @@ function Profile({ shares, title }: { shares: number[]; title: string }) {
  * Paramètres › Règles communes) per supplier over whole weeks, with the evolution per week / month / quarter / year ;
  * the observed lead times ; the ABC / XYZ segmentation of the articles and the coverage target it suggests.
  */
+function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value);
+  useEffect(() => { const t = setTimeout(() => setV(value), ms); return () => clearTimeout(t); }, [value, ms]);
+  return v;
+}
+
 export default function PerformancePage() {
   const [params, setParams] = useSearchParams();
   const tab: Tab = TABS.find((t) => t.id === params.get("tab"))?.id ?? "otd";
@@ -84,7 +90,8 @@ export default function PerformancePage() {
     return { from: keys[Math.max(0, keys.length - MONTH_DEFAULT)], to: keys[keys.length - 1] };
   }, [chips, picked]);
   const dates = range ? { date_from: monthBounds(range.from).from, date_to: monthBounds(range.to).to } : {};
-  const common = { ...dates, planner: perimeter.planner ?? undefined, supplier_id: suppliers.length ? suppliers : undefined, article_id: article.trim() || undefined };
+  const articleQ = useDebounced(article.trim(), 350);      // one request once the typing pauses, not one per key
+  const common = { ...dates, planner: perimeter.planner ?? undefined, supplier_id: suppliers.length ? suppliers : undefined, article_id: articleQ || undefined };
   return (
     <div className="page">
       <div className="page-header">

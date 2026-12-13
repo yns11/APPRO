@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type Params } from "./api";
+import { api, takeWrittenPaths, type Params } from "./api";
 import type {
   ActionOut, AdherenceResponse, AdjustmentOut, ArticleRef, AuditOut, BacklogRow, CockpitResponse, ConsumptionSourceOption, DeliveryPlanResponse, FixedRule, FlagOut, GridResponse, HelpPage, HelpPageSummary, LinkRef, OrphanRow, ParamDoc, ParamOverrideOut,
   FlowsResponse, PdpSheetOut, PdpVersionOut, PerimeterOut, PlanCellOut, PlantCalendar, SearchResponse, ProgramImpactResponse, ProgramRef, ProjectionResponse, RefRow, RefTableInfo, SupplierDetail, SupplierRef, SyncStatus, WeeklyParamsResponse,
@@ -9,10 +9,33 @@ import type {
 import { usePerimeter } from "@/state/PerimeterContext";
 import { useToast } from "@/components/ui";
 
-/** Every write invalidates the engine-derived queries (the backend cache is bumped too). */
+/** Queries a write on the planner's own rows (plan cells, adjustments, flags, transports) cannot change : the
+ * reference lists, the rules, the calendars, the production plan, the ERP-only measures.  The undo journal is
+ * refreshed by its own listener (ActionsBar). */
+const STABLE_AFTER_ENTRY = new Set(["config", "data-sync", "data-calendar", "data-orphans", "data-adherence", "perimeter", "ref-articles", "ref-links",
+  "ref-suppliers", "ref-programs", "ref-tables", "ref-rows", "consumption-sources", "param-schema", "param-fixed", "param-effective", "overrides",
+  "weekly-params", "pdp-sheet", "pdp-versions", "help-pages", "help-page", "perf-otd", "perf-otd-sheet", "perf-otd-months", "perf-lead", "search", "actions"]);
+const ENTRY_PATHS = ["/api/entries/", "/api/transports"];
+let pendingInvalidation: ReturnType<typeof setTimeout> | null = null;
+let pendingAll = false;
+
+/** After a write, the queries it may have changed are fetched again – **once** for a burst of writes (a few cells
+ * typed in a row, a recopy) and **only those** : a cell of the supply table leaves the reference lists, the rules and
+ * the calendars alone ; any other write (reference, parameters, PDP, imports) still invalidates everything. */
 export function useInvalidateAll() {
   const qc = useQueryClient();
-  return () => qc.invalidateQueries();
+  return () => {
+    const paths = takeWrittenPaths();
+    if (!paths.length || paths.some((p) => !ENTRY_PATHS.some((e) => p.startsWith(e)))) pendingAll = true;
+    if (pendingInvalidation) clearTimeout(pendingInvalidation);
+    pendingInvalidation = setTimeout(() => {
+      const all = pendingAll;
+      pendingInvalidation = null;
+      pendingAll = false;
+      if (all) void qc.invalidateQueries();
+      else void qc.invalidateQueries({ predicate: (q) => !STABLE_AFTER_ENTRY.has(String(q.queryKey[0])) });
+    }, 150);
+  };
 }
 
 export function useCockpit(extra?: Params) {
@@ -62,10 +85,10 @@ export function useProgramImpact() {
 }
 
 /** The two editable rows: typed plan cells and adjustment cells. */
-export const usePlanCells = (params?: Params) => useQuery({ queryKey: ["plan-cells", params], queryFn: () => api.get<PlanCellOut[]>("/api/entries/plan", params) });
-export const useAdjustments = (params?: Params) => useQuery({ queryKey: ["adjustments", params], queryFn: () => api.get<AdjustmentOut[]>("/api/entries/adjustments", params) });
+export const usePlanCells = (params?: Params, enabled = true) => useQuery({ queryKey: ["plan-cells", params], queryFn: () => api.get<PlanCellOut[]>("/api/entries/plan", params), enabled, placeholderData: keepPreviousData });
+export const useAdjustments = (params?: Params, enabled = true) => useQuery({ queryKey: ["adjustments", params], queryFn: () => api.get<AdjustmentOut[]>("/api/entries/adjustments", params), enabled, placeholderData: keepPreviousData });
 /** Clicks on read-only cells: ignored firm-order days, refused CBN proposals. */
-export const useFlags = (params?: Params) => useQuery({ queryKey: ["flags", params], queryFn: () => api.get<FlagOut[]>("/api/entries/flags", params) });
+export const useFlags = (params?: Params, enabled = true) => useQuery({ queryKey: ["flags", params], queryFn: () => api.get<FlagOut[]>("/api/entries/flags", params), enabled, placeholderData: keepPreviousData });
 /** Weekly stock-policy calendar of an article: from the reference week to the last PDP week / end of horizon. */
 export const useWeeklyParams = (articleId: string | null) => useQuery({
   queryKey: ["weekly-params", articleId], enabled: !!articleId,

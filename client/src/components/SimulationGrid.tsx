@@ -37,6 +37,25 @@ const HEAD_H = 30;
 const OVERSCAN_COLS = 4;
 const OVERSCAN_PX = 120;
 
+const byColumn = new WeakMap<object, { cols: GridColumns; map: Map<number, unknown[]> }>();
+/** The items of a list grouped by the column of their date, worked out once per list and per set of columns : the
+ * rows ask « what is in column i » for every cell at every render. */
+function inColumn<T>(cols: GridColumns, items: T[] | undefined, dateOf: (x: T) => string, i: number): T[] {
+  if (!items || !items.length) return [];
+  let hit = byColumn.get(items);
+  if (!hit || hit.cols !== cols) {
+    const map = new Map<number, unknown[]>();
+    for (const x of items) {
+      const c = columnOf(cols, dateOf(x));
+      const g = map.get(c);
+      if (g) g.push(x); else map.set(c, [x]);
+    }
+    hit = { cols, map };
+    byColumn.set(items, hit);
+  }
+  return (hit.map.get(i) as T[] | undefined) ?? [];
+}
+
 /** index of the column containing a date (columns are sorted, day or ISO-week ranges) */
 export function columnOf(cols: GridColumns, date: string): number {
   const s = cols.period_start, e = cols.period_end;
@@ -144,7 +163,7 @@ export function SimulationGrid({ cols, articles, planCells, adjustments, flags =
   const toggleFlag = useWrite((f: FlagIn) => api.post<FlagOut | null>("/api/entries/flags/toggle", f),
     (out) => toast.push(out ? (out.kind === "order_ignored" ? `Ordre ferme du ${fmtDate(out.date)} ignoré` : `Proposition du ${fmtDate(out.date)} refusée (ce jour seulement)`) : "Rétabli", "success"));
   /** several days at once (the firm orders or the proposals of a week column) */
-  const toggleFlags = useWrite((fs: FlagIn[]) => Promise.all(fs.map((f) => api.post<FlagOut | null>("/api/entries/flags/toggle", f))),
+  const toggleFlags = useWrite((fs: FlagIn[]) => api.post<(FlagOut | null)[]>("/api/entries/flags/toggle-batch", { flags: fs }),
     (outs) => { const on = outs.filter(Boolean).length; const kind = outs.find(Boolean)?.kind; toast.push(on ? (kind === "proposal_refused" ? `${on} proposition(s) refusée(s)` : `${on} jour(s) d'ordres fermes ignoré(s)`) : `${outs.length} jour(s) rétabli(s)`, "success"); });
 
   /* ---------------- lookups */
@@ -487,7 +506,8 @@ export function SimulationGrid({ cols, articles, planCells, adjustments, flags =
       case "firm": {
         const l = a.lanes[r.li];
         const ordered = laneSeries(l, "orders_firm_ordered"), open = laneSeries(l, "orders_firm_open");
-        const ordersTitle = (i: number) => l.orders.filter((o) => o.order_type === "FIRM" && columnOf(cols, o.expected_date) === i)
+        const firmAt = (i: number) => inColumn(cols, l.orders, (o) => o.expected_date, i).filter((o) => o.order_type === "FIRM");
+        const ordersTitle = (i: number) => firmAt(i)
           .map((o) => `${fmtQty(o.qty_open, unit)} ${t("firm.remaining")} / ${fmtQty(o.qty_ordered, unit)} ${t("firm.ordered")}${o.ref ? ` · ${o.ref}` : ""}${o.expected_time ? ` · ${t("firm.hour")} ${o.expected_time}` : ""}${o.ignored ? ` · ${t("firm.ignored_short")}` : ""}`).join("\n");
         return (
           <tr key={r.key} style={{ height: r.h }}>
@@ -499,9 +519,9 @@ export function SimulationGrid({ cols, articles, planCells, adjustments, flags =
               const partial = qr > 0 && qr < qo;
               const past = i < asOfIdx, wk = weekCol(i);
               // days of the firm orders of the column on / after the reference day (a week column holds several)
-              const days = wk ? [...new Map(l.orders.filter((o) => o.order_type === "FIRM" && o.expected_date >= cols.as_of && columnOf(cols, o.expected_date) === i).map((o) => [o.expected_date, o.ignored] as const)).entries()] : [];
+              const days = wk ? [...new Map(firmAt(i).filter((o) => o.expected_date >= cols.as_of).map((o) => [o.expected_date, o.ignored] as const)).entries()] : [];
               const clickable = qo > 0 && !past && !locked && (!wk || days.length > 0);
-              const ems = [...new Set(l.orders.filter((o) => o.order_type === "FIRM" && columnOf(cols, o.expected_date) === i).flatMap((o) => o.transports ?? []))];
+              const ems = [...new Set(firmAt(i).flatMap((o) => o.transports ?? []))];
               const cls = [...cellBase(i), qo > 0 ? (ignored ? "ignored" : qr > 0 ? "firm-open" : "firm-settled") : "", clickable ? "clickable" : "", l.orders.length && ordersTitle(i) ? "event" : "", ems.length ? "firm-tr" : ""].filter(Boolean).join(" ");
               const text = qo === 0 ? "·" : partial ? <span className="partial">{fmtQty(qr, unit)} / {fmtQty(qo, unit)}</span> : fmtQty(qo, unit);
               const state = qo === 0 ? "" : ignored ? t("firm.ignored") : qr > 0 ? `${t("firm.open", { open: fmtQty(qr, unit), ordered: fmtQty(qo, unit) })}${clickable ? (wk ? t("firm.click_week") : t("firm.click_day")) : ""}` : t("firm.settled", { ordered: fmtQty(qo, unit) });
@@ -519,7 +539,7 @@ export function SimulationGrid({ cols, articles, planCells, adjustments, flags =
       }
       case "fcst": {
         const l = a.lanes[r.li], fc = laneSeries(l, "orders_forecast");
-        const tt = (i: number) => l.orders.filter((o) => o.order_type !== "FIRM" && columnOf(cols, o.expected_date) === i).map((o) => `${ORDER_TYPE_LABELS[o.order_type]} ${fmtQty(o.qty_open, unit)} ${t("firm.remaining")} / ${fmtQty(o.qty_ordered, unit)} ${t("firm.ordered")}${o.ref ? ` · ${o.ref}` : ""}`).join("\n");
+        const tt = (i: number) => inColumn(cols, l.orders, (o) => o.expected_date, i).filter((o) => o.order_type !== "FIRM").map((o) => `${ORDER_TYPE_LABELS[o.order_type]} ${fmtQty(o.qty_open, unit)} ${t("firm.remaining")} / ${fmtQty(o.qty_ordered, unit)} ${t("firm.ordered")}${o.ref ? ` · ${o.ref}` : ""}`).join("\n");
         return plainRow(r, t("row.orders_forecast"), "", (i) => fc?.[i] ?? 0, tt, (i) => (tt(i) ? "event" : ""));
       }
       case "rec": {
@@ -527,7 +547,7 @@ export function SimulationGrid({ cols, articles, planCells, adjustments, flags =
         const sid = l.supplier_id ?? "";
         const inCol = (d: DesadvInfo, i: number) => columnOf(cols, d.issue_date) === i;
         const openOf = (i: number) => l.desadv.filter((d) => inCol(d, i) && !d.received && !d.hidden && !d.journaled);
-        const receiptsOf = (i: number) => (l.receipt_lines ?? []).filter((x: ReceiptInfo) => columnOf(cols, x.receipt_date) === i);
+        const receiptsOf = (i: number) => inColumn(cols, l.receipt_lines, (x: ReceiptInfo) => x.receipt_date, i);
         const bl = (x: { packing_slip: string; order_kind?: string; purch_id?: string }) => `${x.packing_slip ? `BL ${x.packing_slip}` : NO_BL}${x.order_kind === "po" ? ` · PO ${x.purch_id ?? ""} (commande fermée déclarée)` : ""}`;
         const acr = (x: ReceiptInfo) => (x.booked ? "comptabilisé" : `ACR à valider${(() => { const d = Math.round((new Date(cols.as_of).getTime() - new Date(x.receipt_date).getTime()) / 86400000); return d >= 7 ? ` depuis ${d} j` : ""; })()}`);
         // why a receipt carries a red dot: manual receipt (no BL) or a BL unknown to the processed DESADV

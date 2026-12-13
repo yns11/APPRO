@@ -49,6 +49,13 @@ export function onRecordedAction(fn: ActionListener): () => void {
   return () => { actionListeners.delete(fn); };
 }
 
+/** Paths written (PUT / POST / DELETE) since the last invalidation of the queries : they tell how far it must reach. */
+const writtenPaths: string[] = [];
+/** The paths written since the last call, forgotten once read. */
+export function takeWrittenPaths(): string[] {
+  return writtenPaths.splice(0, writtenPaths.length);
+}
+
 async function request<T>(method: string, path: string, body?: unknown, params?: Params, raw?: FormData, opts?: WriteOpts): Promise<T> {
   const headers: Record<string, string> = {};
   const init: RequestInit = { method, headers };
@@ -58,6 +65,7 @@ async function request<T>(method: string, path: string, body?: unknown, params?:
     init.body = JSON.stringify(body);
   }
   if (opts?.group) headers["X-Action-Group"] = opts.group;
+  if (method !== "GET") writtenPaths.push(path);
   const res = await fetch(`${path}${qs(params)}`, init);
   if (!res.ok) { const err = await parseError(res); throw new ApiError(res.status, err.message, err.detail); }
   const actionId = res.headers.get("X-Action-Id");

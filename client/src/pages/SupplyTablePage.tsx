@@ -46,10 +46,12 @@ export default function SupplyTablePage() {
     if (suppliers.some((id) => !lists.data!.suppliers.some((s) => s.id === id))) setSuppliers(suppliers.filter((id) => lists.data!.suppliers.some((s) => s.id === id)));
   }, [lists.data, program, suppliers]);
   const grid = useGrid({ program_id: program || undefined, supplier_id: suppliers.length ? suppliers : undefined, q: q || undefined, page, page_size: pageSize, sort });
-  const planCells = usePlanCells();
-  const adjustments = useAdjustments();
-  const flags = useFlags();
   const articles = useMemo(() => grid.data?.articles ?? [], [grid.data]);
+  // the typed cells, adjustments and flags of the articles and of the window on screen (not every row ever typed)
+  const scope = useMemo(() => ({ article_ids: articles.map((a) => a.article.article_id), date_from: grid.data?.period_start?.[0] }), [articles, grid.data]);
+  const planCells = usePlanCells(scope, articles.length > 0);
+  const adjustments = useAdjustments(scope, articles.length > 0);
+  const flags = useFlags(scope, articles.length > 0);
   const total = grid.data?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const exportUrl = api.downloadUrl("/api/exports/simulation.xlsx", { planner: engineParams.planner, granularity: perimeter.granularity === "week" ? "week" : "day", article_ids: articles.map((a) => a.article.article_id) });

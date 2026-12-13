@@ -154,14 +154,43 @@ print("Contrôles OK")
 # COMMAND ----------
 
 # --- Publication : DELETE + COPY dans une transaction par table, puis journal ---------------------
+# Une table dont le contenu source n'a pas bougé depuis la dernière copie (même empreinte, même nombre de lignes)
+# est laissée telle quelle ; la version des données de l'application n'est incrémentée que si une table a été écrite.
 results = {}
 run_id = json.loads(ctx.toJson()).get("tags", {}).get("jobRunId", "notebook")
 today = dt.date.today()
+with conn.cursor() as cur:
+    cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND table_name = 'erp_sync_log' AND column_name = 'content_hash'", (W["pg_schema"],))
+    FINGERPRINTS = cur.fetchone() is not None       # colonne créée par l'application à son démarrage
+conn.commit()
+written_any = False
 for target, (columns, query) in QUERIES.items():
     df = spark.sql(query)
     missing = [c for c in columns if c not in df.columns]          # first_seen des commandes : posé par le job
     df = df.select(*[c for c in columns if c not in missing])
+    fingerprint = None
+    if FINGERPRINTS:
+        try:
+            fp = df.selectExpr("count(*) AS n", "coalesce(sum(cast(xxhash64(*) AS decimal(38, 0))), 0) AS h").first()
+            fingerprint = f"{int(fp['n'])}:{int(fp['h'])}"
+        except Exception as exc:
+            print(f"{target}: empreinte indisponible ({type(exc).__name__}), copie complète")
+    if fingerprint:
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("SELECT content_hash FROM {}.erp_sync_log WHERE table_name = %s").format(sql.Identifier(W["pg_schema"])), (target,))
+            known = cur.fetchone()
+            cur.execute(sql.SQL("SELECT count(*) FROM {}.{}").format(sql.Identifier(W["pg_schema"]), sql.Identifier(target)))
+            present = int(cur.fetchone()[0])
+        conn.commit()
+        if known is not None and known[0] == fingerprint and present == int(fingerprint.split(":")[0]):
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(sql.SQL("UPDATE {}.erp_sync_log SET synced_at = %s, run_id = %s WHERE table_name = %s").format(sql.Identifier(W["pg_schema"])),
+                            (dt.datetime.utcnow(), str(run_id), target))
+            results[target] = present
+            print(f"{target}: contenu inchangé, table laissée telle quelle ({present} ligne(s))")
+            continue
     n = 0
+    written_any = True
     with conn.transaction(), conn.cursor() as cur:
         previous = {}
         if target == "erp_purchase_orders" and "first_seen" in missing:
@@ -181,12 +210,16 @@ for target, (columns, query) in QUERIES.items():
                             "ON CONFLICT (table_name) DO UPDATE SET row_count = EXCLUDED.row_count, synced_at = EXCLUDED.synced_at, "
                             "source = EXCLUDED.source, run_id = EXCLUDED.run_id").format(sql.Identifier(W["pg_schema"])),
                     (target, n, dt.datetime.utcnow(), f"{W['erp_catalog']}.{W['erp_schema']}", str(run_id)))
+        if FINGERPRINTS:
+            keep = fingerprint if fingerprint and int(fingerprint.split(":")[0]) == n else None
+            cur.execute(sql.SQL("UPDATE {}.erp_sync_log SET content_hash = %s WHERE table_name = %s").format(sql.Identifier(W["pg_schema"])), (keep, target))
     results[target] = n
     print(f"{target}: {n} ligne(s)")
-# the application drops its cached calculations (shared counter app_meta.data_version)
-with conn.transaction(), conn.cursor() as cur:
-    cur.execute(sql.SQL("INSERT INTO {}.app_meta (key, value) VALUES ('data_version', '1') "
-                        "ON CONFLICT (key) DO UPDATE SET value = (CAST(app_meta.value AS INTEGER) + 1)::text").format(sql.Identifier(W["pg_schema"])))
+# the application checks its tables again (shared counter app_meta.data_version) : only when a table was written
+if written_any:
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(sql.SQL("INSERT INTO {}.app_meta (key, value) VALUES ('data_version', '1') "
+                            "ON CONFLICT (key) DO UPDATE SET value = (CAST(app_meta.value AS INTEGER) + 1)::text").format(sql.Identifier(W["pg_schema"])))
 conn.commit()   # nothing may stay pending : a connection closed with an open transaction rolls it back
 conn.close()
 display(spark.createDataFrame([(k, v) for k, v in results.items()], ["table", "lignes"]))

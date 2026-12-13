@@ -273,6 +273,36 @@ def toggle_flag(body: S.FlagIn, request: Request, response: Response, ctx: AppCo
     return row
 
 
+@router.post("/flags/toggle-batch", response_model=list[S.FlagOut | None])
+def toggle_flags(body: S.FlagBatchIn, request: Request, response: Response, ctx: AppContext = Depends(ctx_dep),
+                 session: Session = Depends(session_dep), user: str = Depends(current_user), access: Access = Depends(access_dep)):
+    """The clicks of one gesture (the firm orders or the proposals of a week column), toggled together : one
+    transaction, one data version, **one action** to undo – instead of one request per day.  Everything is checked
+    before anything is written."""
+    if not body.flags:
+        return []
+    as_of: dict[str, dt.date] = {}
+    for f in body.flags:
+        _check_article(ctx, f.article_id)
+        access.require_article(f.article_id)
+        if f.kind == "order_ignored":
+            if f.article_id not in as_of:
+                as_of[f.article_id] = mrp_service.compute(ctx, session, article_ids=[f.article_id]).as_of
+            if f.date < as_of[f.article_id]:
+                raise HTTPException(422, f"Seules les commandes fermes à partir de la date de référence ({as_of[f.article_id].isoformat()}) peuvent être ignorées")
+    rec = actions.Recorder(session, user, actions.group_of(request))
+    for f in body.flags:
+        rec.before("flag", {"kind": f.kind, "article_id": f.article_id, "supplier_id": f.supplier_id or "", "date": f.date})
+    rows = [mrp_service.toggle_flag(session, user, f.article_id, f.supplier_id, f.date, f.kind, f.qty, f.note) for f in body.flags]
+    first = body.flags[0]
+    articles = {f.article_id for f in body.flags}
+    label = (f"{FLAG_LABELS.get(first.kind, first.kind)} {first.article_id}" + (f" · {first.supplier_id}" if first.supplier_id else "")
+             + (f" · {_d(first.date)}" if len(body.flags) == 1 else f" · {len(body.flags)} jours"))
+    rec.done("flag", label, first.article_id if len(articles) == 1 else None, response)
+    ctx.commit(session)
+    return rows
+
+
 @router.delete("/flags/{flag_id}", status_code=204)
 def delete_flag(flag_id: str, response: Response, ctx: AppContext = Depends(ctx_dep), session: Session = Depends(session_dep),
                 user: str = Depends(current_user), access: Access = Depends(access_dep)):

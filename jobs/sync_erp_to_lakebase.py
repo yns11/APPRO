@@ -158,8 +158,46 @@ def bump_data_version(conn, pg_schema: str) -> None:
             "ON CONFLICT (key) DO UPDATE SET value = (CAST(app_meta.value AS INTEGER) + 1)::text").format(sql.Identifier(pg_schema)))
 
 
-def publish(conn, spark, query: str, name: str, pg_schema: str, run_id: str, source: str) -> int:
-    """One fact table: DELETE + COPY in a single transaction, then the sync log."""
+def content_fingerprint(df) -> str | None:
+    """Fingerprint of the rows a query returns, computed by Spark in one aggregation : row count and sum of the
+    64-bit hash of every row (the order of the rows does not matter).  ``None`` when it cannot be computed : the
+    table is then copied as before."""
+    try:
+        row = df.selectExpr("count(*) AS n", "coalesce(sum(cast(xxhash64(*) AS decimal(38, 0))), 0) AS h").first()
+        return f"{int(row['n'])}:{int(row['h'])}"
+    except Exception as exc:        # an engine without xxhash64, a column type it cannot hash…
+        LOGGER.warning("Empreinte du contenu indisponible (%s) : copie complète", type(exc).__name__)
+        return None
+
+
+def _log_has_fingerprint(conn, pg_schema: str) -> bool:
+    """The ``content_hash`` column of the journal is created by the application at start-up : an application
+    deployed before it leaves the job copy everything at every run, as it always did."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND table_name = 'erp_sync_log' "
+                    "AND column_name = 'content_hash'", (pg_schema,))
+        return cur.fetchone() is not None
+
+
+def unchanged(conn, pg_schema: str, target: str, fingerprint: str | None) -> bool:
+    """Does the mirror table already hold exactly this content ?  Same fingerprint as the last copy **and** the
+    row count the fingerprint announces (a table emptied or reloaded by hand is copied again)."""
+    from psycopg import sql
+    if not fingerprint:
+        return False
+    with conn.cursor() as cur:
+        cur.execute(sql.SQL("SELECT content_hash FROM {}.erp_sync_log WHERE table_name = %s").format(sql.Identifier(pg_schema)), (target,))
+        row = cur.fetchone()
+        if row is None or row[0] != fingerprint:
+            return False
+        cur.execute(sql.SQL("SELECT count(*) FROM {}.{}").format(sql.Identifier(pg_schema), sql.Identifier(target)))
+        return int(cur.fetchone()[0]) == int(fingerprint.split(":")[0])
+
+
+def publish(conn, spark, query: str, name: str, pg_schema: str, run_id: str, source: str, fingerprints: bool = False) -> int | None:
+    """One fact table: DELETE + COPY in a single transaction, then the sync log.  With ``fingerprints`` (the journal
+    of the application holds the column), a table whose source content did not move since the last copy is **left
+    as it is** : only the time of the check is recorded.  Returns the rows written, ``None`` when nothing was."""
     from psycopg import sql
     columns = list(TABLES[name].column_names)
     target = f"erp_{name[4:]}"
@@ -169,6 +207,13 @@ def publish(conn, spark, query: str, name: str, pg_schema: str, run_id: str, sou
     missing = [c for c in columns if c not in df.columns]
     df = df.select(*[c for c in columns if c not in missing])
     started = dt.datetime.now(dt.timezone.utc)
+    fingerprint = content_fingerprint(df) if fingerprints else None
+    if fingerprints and unchanged(conn, pg_schema, target, fingerprint):
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute(sql.SQL("UPDATE {}.erp_sync_log SET synced_at = %s, run_id = %s WHERE table_name = %s").format(sql.Identifier(pg_schema)),
+                        (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None), run_id, target))
+        LOGGER.info("[%s] contenu inchangé (%s) : table laissée telle quelle", target, fingerprint)
+        return None
     written = 0
     today = dt.date.today()
     with conn.transaction(), conn.cursor() as cur:
@@ -195,11 +240,17 @@ def publish(conn, spark, query: str, name: str, pg_schema: str, run_id: str, sou
             "ON CONFLICT (table_name) DO UPDATE SET row_count = EXCLUDED.row_count, synced_at = EXCLUDED.synced_at, "
             "source = EXCLUDED.source, run_id = EXCLUDED.run_id").format(sql.Identifier(pg_schema)),
             (target, written, dt.datetime.now(dt.timezone.utc).replace(tzinfo=None), source, run_id))
+        if fingerprints:
+            # the fingerprint announces the rows read for it : kept only when the copy wrote that many (the source
+            # may have moved between the two reads ; the next run then copies again)
+            keep = fingerprint if fingerprint and int(fingerprint.split(":")[0]) == written else None
+            cur.execute(sql.SQL("UPDATE {}.erp_sync_log SET content_hash = %s WHERE table_name = %s").format(sql.Identifier(pg_schema)),
+                        (keep, target))
     LOGGER.info("[%s] %d ligne(s) publiées en %.1f s", target, written, (dt.datetime.now(dt.timezone.utc) - started).total_seconds())
     return written
 
 
-def run(args: argparse.Namespace) -> dict[str, int]:
+def run(args: argparse.Namespace) -> dict[str, int | None]:
     import psycopg
     tables = ErpTables(catalog=args.catalog, schema=args.schema, orders=args.orders_table, receipts=args.receipts_table,
                        consumption=args.consumption_table or "", desadv=args.desadv_table or "",
@@ -220,12 +271,18 @@ def run(args: argparse.Namespace) -> dict[str, int]:
         LOGGER.warning("La table %s n'a pas de colonne Heure_debut : heure de livraison laissée vide (mettre à jour la requête commandes_edi)", tables.orders)
     queries = {k: v for k, v in fact_queries(tables).items() if k in queries}
     info = conninfo(args.endpoint or None, args.branch or None, args.pg_database, args.pg_host or None, args.pg_user or None)
-    results: dict[str, int] = {}
+    results: dict[str, int | None] = {}
     with psycopg.connect(info, autocommit=False) as conn:
         _check_targets(conn, args.pg_schema, [f"erp_{n[4:]}" for n in queries])
+        fingerprints = _log_has_fingerprint(conn, args.pg_schema)
+        conn.commit()
         for name, query in queries.items():
-            results[name] = publish(conn, spark, query, name, args.pg_schema, args.run_id, source_of(tables, name).replace("`", ""))
-        bump_data_version(conn, args.pg_schema)     # the application drops its cached calculations
+            results[name] = publish(conn, spark, query, name, args.pg_schema, args.run_id, source_of(tables, name).replace("`", ""),
+                                    fingerprints=fingerprints)
+        if any(n is not None for n in results.values()):
+            bump_data_version(conn, args.pg_schema)     # the application checks its tables again and reloads those that moved
+        else:
+            LOGGER.info("Aucune table modifiée : la version des données de l'application ne bouge pas")
     return results
 
 

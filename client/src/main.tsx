@@ -8,7 +8,9 @@ import { ToastProvider } from "@/components/ui";
 import "./styles/base.css";
 import "./styles/components.css";
 
-const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
+// staleTime : a query answered a few seconds ago is not fetched again each time a component mounts (a write
+// invalidates what it changes : lib/queries.ts)
+const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false, staleTime: 15_000 } } });
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

@@ -602,6 +602,12 @@ class FlagIn(BaseModel):
     note: str | None = Field(None, max_length=500)
 
 
+class FlagBatchIn(BaseModel):
+    """Several clicks in one gesture (the days of a week column) : one write, one action of the undo journal."""
+
+    flags: list[FlagIn] = Field(default_factory=list, max_length=120)
+
+
 class FlagOut(ORM):
     id: str
     article_id: str
