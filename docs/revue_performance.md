@@ -325,3 +325,83 @@ Lecture des résultats :
   (`services/mrp_service.py:276`), ce qui double le coût mesuré au § 3.
 * Somme des `row_count` de la requête 1 : compter environ 2,3 s de calcul par million de lignes et par requête tant
   que 1.1 n'est pas fait.
+
+## 7. Recalage sur les volumes réels (relevé du 13/12/2026)
+
+Résultat des cinq requêtes du § 6 en production, et ce qu'il change.
+
+| Relevé | Valeur | Conséquence |
+|---|---|---|
+| Miroir ERP | 166 000 lignes, dont 85 % sur des articles du référentiel | six fois moins que le jeu C : la production ressemble au jeu B. L'action 2.1 (filtrer le job) ne rapporte presque rien : **retirée**. |
+| Lignes mortes | 0 sur toutes les tables `erp_*` | le nettoyage automatique suit : action 2.3 **retirée**. |
+| Snapshots de stock | 56 000 lignes depuis le 21/08, un tiers du miroir | seule table qui grossit vite : environ 200 000 lignes quand les 400 jours seront atteints. |
+| Heure limite de commande | aucun fournisseur | pas de reconstruction supplémentaire à chaque calcul. |
+| Point zéro | 12/09/2026, 180 articles actifs | fenêtre de calcul de 456 jours aujourd'hui. |
+| Journal des actions | 1 125 actions sur 7 jours | `GET /api/actions` exécute une requête SQL par action de l'utilisateur, à chaque page et après chaque écriture : action 1.6 **remontée**. |
+| Marques | 1 106 pour 180 articles | la plupart des articles portent probablement un refus expiré (cause C4 bis) : à confirmer par la requête ci-dessous. |
+| Versions de PDP | 45 versions, 60 000 lignes | lecture bornée à la version active : sans effet mesurable aujourd'hui. |
+| Commandes | dates de 2005 à 2088 | essayé : aucun effet sur les temps de réponse ; à regarder côté données (un ordre ferme de 2005 encore ouvert reste « en retard »). |
+
+Mesures sur un jeu **calibré sur ces volumes** (176 articles, 204 000 lignes, point zéro à 92 jours, réceptions
+depuis 2022, 19 000 DESADV, tables applicatives vieillies), machine de développement :
+
+| Route | Aujourd'hui | Jeu de données construit une fois (1.1) |
+|---|---:|---:|
+| `/api/config` | 764 ms | 9 ms |
+| Tableau d'approvisionnement, cache chaud | 730 ms | 33 ms |
+| Fiche article, cache chaud | 756 ms | 17 ms |
+| Flux du jour | 605 ms | 54 ms |
+| Calendrier | 672 ms | 10 ms |
+| Planning transport | 670 ms | 23 ms |
+| Saisie d'une cellule + relecture du tableau | 2 661 ms | non mesuré |
+
+La cause principale est donc confirmée à votre échelle, avec un coût de 0,6 à 0,8 s par lecture au lieu de 2 s. Ce
+qui fait la lenteur ressentie est la **répétition** : une cellule saisie déclenche quatre à cinq de ces lectures, et
+chaque écriture de l'un des approvisionneurs vide le cache de tous les autres.
+
+Deux requêtes complémentaires :
+
+```sql
+-- refus expirés : combien d'articles sont calculés deux fois
+SELECT kind, count(*) AS marques, count(DISTINCT article_id) AS articles, count(*) FILTER (WHERE date < current_date) AS passees
+FROM appro.app_cell_flags GROUP BY kind;
+-- taille du journal par personne (une requête SQL par action à chaque page)
+SELECT "user", count(*) FROM appro.app_actions WHERE state <> 'discarded' GROUP BY 1 ORDER BY 2 DESC;
+```
+
+### Fenêtre du moteur de calcul : effet mesuré et proposition
+
+Le « moteur » est le moteur de calcul de l'application (`backend/appro/engine`) : il part du stock de référence du
+point zéro, rejoue chaque jour passé (consommation, réceptions, ajustements) jusqu'à aujourd'hui, puis projette 52
+semaines. Le nombre de jours calculés par article vaut donc « jours depuis le point zéro + 364 » et augmente d'un par
+jour. Temps du moteur pour 176 articles, chacun portant un refus expiré :
+
+| Âge du point zéro | Fenêtre | Aujourd'hui | Après les actions 1.3 et 1.4 |
+|---|---:|---:|---:|
+| 7 jours | 372 j | 2 179 ms | 791 ms |
+| 92 jours (votre situation) | 457 j | 2 497 ms | 788 ms |
+| 1 an | 730 j | 3 601 ms | 999 ms |
+| 2 ans | 1 095 j | 4 749 ms | 1 490 ms |
+
+Proposition :
+
+1. **Ne pas toucher à la règle maintenant.** Une fois les actions 1.3 et 1.4 faites, l'âge du point zéro ne coûte
+   presque plus rien la première année (788 ms à 92 jours, 999 ms à un an, pour tout le référentiel).
+2. **Limiter ce qui part au navigateur** (action 1.9) : la liste des snapshots ERP jointe à chaque article grandit avec
+   le point zéro, jusqu'à 400 entrées par article.
+3. **Recaler le point zéro une fois par an, à l'inventaire**, par une action guidée de l'administrateur : charger le
+   stock compté à sa date et archiver les ajustements antérieurs. L'archivage est indispensable : aujourd'hui un
+   ajustement daté avant le point zéro s'ajoute au stock de référence (`engine/runner.py:191-203`), il serait donc
+   compté une seconde fois dans un stock qui l'intègre déjà.
+
+Effet d'un recalage pour les utilisateurs : rien n'existe avant le nouveau point zéro dans le tableau
+d'approvisionnement et la fiche article (courbe de stock, comparaison au stock ERP, feuille PDP et adhérence
+repartent de cette date ; la détection de dérive demande de nouveau ses trois snapshots). L'OTD, les délais
+observés, les transports et le journal ne changent pas. Le point de reprise automatique évoqué en 4.1 est écarté : à
+180 articles son gain ne justifie pas sa complexité.
+
+### Ordre révisé
+
+1.1, 1.3, 1.4, 1.6, 1.8, 1.11, puis le reste du lot 1 ; lot 2 réduit à 2.2, 2.4, 2.5 et 2.6 ; lot 3 à rejuger après
+mesure (le recalcul complet du référentiel tomberait sous la seconde) ; 4.1 remplacé par le recalage annuel
+ci-dessus.
