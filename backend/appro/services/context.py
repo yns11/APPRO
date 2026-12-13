@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import logging
 import threading
 import time
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import Settings, get_settings
 from ..data import reference
+from ..data.assembler import ArticleIndex, erp_dataset, perimeter_view, working_copy
 from ..data.erp_sql import ErpTables
 from ..data.schemas import REFERENCE_TABLES, TABLES, coerce
 from ..data.sources import FactSource, LakebaseSource, LocalCsvSource, UnityCatalogSource
@@ -30,6 +32,7 @@ from ..data.store import (
     make_engine,
     read_data_version,
 )
+from ..engine.models import Dataset
 
 log = logging.getLogger(__name__)
 
@@ -53,24 +56,54 @@ def build_source(settings: Settings, engine) -> FactSource:
     return LocalCsvSource(settings.seed_dir, settings.cache_ttl_seconds)
 
 
+def frame_digest(df: pd.DataFrame) -> str:
+    """Fingerprint of the content of a (small) reference frame : two reads of an unchanged table give the same."""
+    body = df.to_json(orient="split", date_format="iso", default_handler=str)
+    return hashlib.sha1(body.encode()).hexdigest()
+
+
+@dataclass
+class _RefFrame:
+    frame: pd.DataFrame
+    digest: str
+    version: int          # data version at which the frame was last checked against the database
+
+
 @dataclass
 class AppContext:
+    """What stays in memory, and what makes it leave :
+
+    * ``_results`` – answers valid for **one data version** (the assembled calculation of a perimeter) : dropped at
+      every write, by any process ;
+    * ``_cache`` – results addressed by **their inputs** (the calculation of one article, the OTD lines), under a
+      memory budget : a write that does not touch those inputs leaves them in place ;
+    * reference frames – read again after a write, kept (same object, same fingerprint) when the table did not move ;
+    * the engine dataset – built once per state of the reference tables and of the ERP facts (:meth:`dataset`)."""
+
     settings: Settings
     source: FactSource
     session_factory: sessionmaker[Session]
     _version: int = 0
     _cache: "OrderedDict[str, tuple[Any, int]]" = field(default_factory=OrderedDict)   # key → (value, bytes), least recently used first
     _cache_bytes: int = 0
-    _ref_cache: dict[str, pd.DataFrame] = field(default_factory=dict)
+    _results: dict[str, Any] = field(default_factory=dict)
+    _ref_cache: dict[str, _RefFrame] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _checked_at: float = 0.0
+    _ds_lock: threading.Lock = field(default_factory=threading.Lock)
+    _ds_token: tuple | None = None
+    _ds_full: dict[tuple, Dataset] = field(default_factory=dict)             # holidays → full dataset
+    _ds_index: dict[tuple, ArticleIndex] = field(default_factory=dict)
+    _ds_views: "OrderedDict[tuple, Dataset]" = field(default_factory=OrderedDict)
+    stats: dict[str, int] = field(default_factory=lambda: {"dataset_builds": 0, "ref_reloads": 0, "ref_changes": 0})
 
-    # ---- data version: bumped on every write so cached MRP results are invalidated.  The counter
-    # lives in the database (``app_meta``): the app runs several worker processes, each with its own
-    # memory cache, and a write served by one process must invalidate the caches of the others.
+    # ---- data version: bumped on every write.  The counter lives in the database (``app_meta``): the app runs
+    # several worker processes, each with its own memory cache, and a write served by one process must be seen by
+    # the others.  A new version drops the answers valid for one version and makes everything else check itself
+    # again (reference frames against the database, mirror tables against the synchronisation journal).
     def sync_version(self, session: Session | None = None) -> int:
-        """Read the shared counter (with the request session when there is one) and drop the local
-        caches when another process bumped it.  Without a session the check is throttled."""
+        """Read the shared counter (with the request session when there is one).  Without a session the check is
+        throttled."""
         if session is None:
             if time.monotonic() - self._checked_at < 1.0:
                 return self._version
@@ -78,14 +111,21 @@ class AppContext:
                 v = read_data_version(own)
         else:
             v = read_data_version(session)
+        moved = False
         with self._lock:
             self._checked_at = time.monotonic()
             if v != self._version:
                 self._version = v
-                self._cache.clear()
-                self._cache_bytes = 0
-                self._ref_cache.clear()
+                self._results.clear()
+                moved = True
+        if moved:
+            self._source_invalidate()
         return v
+
+    def _source_invalidate(self) -> None:
+        invalidate = getattr(self.source, "invalidate", None)
+        if invalidate is not None:
+            invalidate()
 
     @property
     def data_version(self) -> int:
@@ -112,9 +152,19 @@ class AppContext:
     def _set_version(self, v: int) -> None:
         with self._lock:
             self._version, self._checked_at = v, time.monotonic()
-            self._cache.clear()
-            self._cache_bytes = 0
-            self._ref_cache.clear()
+            self._results.clear()
+        self._source_invalidate()
+
+    def result_get(self, key: str):
+        """An answer computed for the current data version (dropped at the next write)."""
+        with self._lock:
+            return self._results.get(key)
+
+    def result_set(self, key: str, value: Any) -> None:
+        with self._lock:
+            if len(self._results) >= 512:      # many perimeters between two writes : start again rather than grow
+                self._results.clear()
+            self._results[key] = value
 
     def cache_get(self, key: str):
         with self._lock:
@@ -146,7 +196,8 @@ class AppContext:
 
     def cache_stats(self) -> dict[str, int]:
         with self._lock:
-            return {"entries": len(self._cache), "bytes": self._cache_bytes, "budget": self.cache_budget}
+            return {"entries": len(self._cache), "bytes": self._cache_bytes, "budget": self.cache_budget,
+                    "results": len(self._results), "dataset_views": len(self._ds_views), **self.stats}
 
     def session(self) -> Session:
         return self.session_factory()
@@ -155,16 +206,109 @@ class AppContext:
     def table(self, name: str) -> pd.DataFrame:
         if name not in REFERENCE_TABLES:
             return self.source.table(name)
-        self.sync_version()  # other processes may have written the reference tables
+        return self._ref(name).frame
+
+    def _ref(self, name: str) -> _RefFrame:
+        """The reference frame, checked once per data version : after a write (other processes may have written the
+        reference tables) the table is read again ; when its content did not move the frame in memory **stays the
+        same object**, so everything built from it stays valid."""
+        v = self.sync_version()
         with self._lock:
             hit = self._ref_cache.get(name)
-        if hit is not None:
+        if hit is not None and hit.version == v:
             return hit
         with self.session() as session:
             df = reference.frame(session, name)
+        digest = frame_digest(df)
         with self._lock:
-            self._ref_cache[name] = df
-        return df
+            self.stats["ref_reloads"] += 1
+            hit = self._ref_cache.get(name)
+            if hit is not None and hit.digest == digest:
+                hit.version = v
+                return hit
+            self.stats["ref_changes"] += 1
+            self._ref_cache[name] = hit = _RefFrame(df, digest, v)
+            return hit
+
+    def snapshot(self, *names: str) -> tuple[tuple, dict[str, pd.DataFrame]]:
+        """The frames of the tables named and their **token** (the fingerprint of a reference table, the load number
+        of a fact table), read together.  Two equal tokens = the same frames : what was built from them can be
+        served again ; what is built from this snapshot belongs to this token, whatever is written meanwhile."""
+        token: list[Any] = []
+        frames: dict[str, pd.DataFrame] = {}
+        for n in names:
+            if n in REFERENCE_TABLES:
+                ref = self._ref(n)
+                frames[n] = ref.frame
+                token.append(ref.digest)
+            else:
+                frames[n], gen = self.source.frame_gen(n)
+                token.append(gen)
+        return tuple(token), frames
+
+    def token(self, *names: str) -> tuple:
+        return self.snapshot(*names)[0]
+
+    # ---- the engine dataset : every row of every fact table turned into records, **once** per state of the data
+    def dataset(self, planner: str | None = None, article_ids: list[str] | None = None,
+                holidays: list[dt.date] | None = None) -> Dataset:
+        """The dataset of a perimeter (reference + ERP facts ; the planner cells and the production plan are added
+        by the caller).  The full dataset is built once per state of the tables it reads and kept ; a perimeter is a
+        view of it.  The object returned belongs to the caller ; the records inside are shared : read them only."""
+        token, frames = self.snapshot(*DATASET_TABLES)
+        hkey = tuple(holidays or ())
+        with self._ds_lock:               # one build at a time : the other requests wait for it instead of starting theirs
+            if token != self._ds_token:
+                self._ds_token = token
+                self._ds_full.clear()
+                self._ds_index.clear()
+                self._ds_views.clear()
+            full = self._ds_full.get(hkey)
+            if full is None:
+                t0 = time.perf_counter()
+                full = self._ds_full[hkey] = erp_dataset(frames.__getitem__, holidays=list(hkey))
+                self.stats["dataset_builds"] += 1
+                log.info("Jeu de données construit en %.0f ms (%d articles, %d commandes, %d réceptions)",
+                         1000 * (time.perf_counter() - t0), len(full.articles), len(full.orders), len(full.receipts))
+            if not planner and not article_ids:
+                return working_copy(full, token)
+            key = (hkey, (planner or "").upper(), tuple(article_ids or ()))
+            view = self._ds_views.get(key)
+            if view is None:
+                index = None
+                if article_ids and len(article_ids) == 1:
+                    index = self._ds_index.get(hkey)
+                    if index is None:
+                        index = self._ds_index[hkey] = ArticleIndex(full)
+                view = perimeter_view(full, planner=planner, article_ids=article_ids, index=index)
+                self._ds_views[key] = view
+                while len(self._ds_views) > 2000:
+                    self._ds_views.popitem(last=False)
+            else:
+                self._ds_views.move_to_end(key)
+            return working_copy(view, token)
+
+
+#: every table :func:`appro.data.assembler.erp_dataset` reads : the dataset stands as long as none of them moved
+DATASET_TABLES = ("ref_articles", "ref_consumption_terms", "ref_delivery_schedule", "ref_suppliers", "ref_calendars",
+                  "ref_article_suppliers", "ref_programs", "ref_bom", "ref_closed_orders", "fct_stock",
+                  "fct_consumption_actual", "fct_purchase_orders", "fct_receipts", "fct_desadv", "fct_prices", "fct_stock_snapshot")
+
+
+def article_size(ar: Any) -> int:
+    """Rough memory footprint of the result of one article (same rule as :func:`estimate_size`)."""
+    import numpy as np
+    total = 16_384
+    for v in ar.__dict__.values():
+        if isinstance(v, np.ndarray):
+            total += int(v.nbytes)
+        elif isinstance(v, list):
+            for x in v:
+                for w in getattr(x, "__dict__", {}).values():
+                    if isinstance(w, np.ndarray):
+                        total += int(w.nbytes)
+                total += 256
+    return total
 
 
 def estimate_size(value: Any) -> int:

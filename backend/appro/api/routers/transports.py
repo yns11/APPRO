@@ -16,7 +16,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ...data.assembler import erp_dataset
 from ...data.store import AppCellFlag, AppTransport
 from ...engine.calendar import iso_week_monday
 from ...engine.models import CellFlag, Dataset
@@ -68,7 +67,7 @@ def _dock_closed(ctx: AppContext) -> dict[str, set[dt.date]]:
 
 def _dataset(ctx: AppContext, session: Session, planner: str | None = None) -> Dataset:
     """The ERP dataset with the « commande ignorée » flags of the planners (an ignored order rides no truck)."""
-    ds = erp_dataset(ctx.table, planner=planner)
+    ds = ctx.dataset(planner=planner)
     ids = {a.article_id for a in ds.articles}
     for f in session.scalars(select(AppCellFlag).where(AppCellFlag.kind == "order_ignored")):
         if f.article_id in ids:

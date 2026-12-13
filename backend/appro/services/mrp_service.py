@@ -13,7 +13,6 @@ from typing import Any, Iterable
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..data.assembler import erp_dataset
 from ..data.store import (
     AppAdjustment,
     AppCellFlag,
@@ -29,7 +28,7 @@ from ..engine.calendar import iso_week_label, iso_week_monday
 from ..engine.models import AdjustCell, CellFlag, Dataset, EngineParams, MrpResult, PlanCell
 from ..engine.models import PdpLine as EnginePdpLine
 from ..engine.runner import resolve_as_of, resolve_init_date
-from .context import AppContext
+from .context import AppContext, article_size
 from .expression import evaluate
 
 log = logging.getLogger(__name__)
@@ -60,15 +59,24 @@ def cutoff_passed(suppliers: Iterable[Any], now: dt.datetime | None = None, tz: 
 
 
 def apply_weekly_overrides(ds: Dataset, overrides: list[ParamOverride]) -> list[str]:
+    """Put the weekly values of the stock policy on the articles of the dataset.  The article records are shared
+    with the cached dataset : an article that receives a value is **replaced by a copy** in this dataset."""
     notes = []
     arts = {a.article_id: a for a in ds.articles}
+    own: dict[str, Any] = {}
     for o in overrides:
         if o.scope != "article_week" or o.key1 not in arts or o.field not in ARTICLE_WEEK_FIELDS:
             continue
         try:
-            arts[o.key1].weekly.setdefault(o.key2, {})[o.field] = ARTICLE_WEEK_FIELDS[o.field](o.value)
+            value = ARTICLE_WEEK_FIELDS[o.field](o.value)
         except (TypeError, ValueError) as exc:
             notes.append(f"paramètre {o.key1}/{o.key2}/{o.field}={o.value!r} ignoré : {exc}")
+            continue
+        if o.key1 not in own:
+            own[o.key1] = dataclasses.replace(arts[o.key1], weekly={wk: dict(v) for wk, v in arts[o.key1].weekly.items()})
+        own[o.key1].weekly.setdefault(o.key2, {})[o.field] = value
+    if own:
+        ds.articles = [own.get(a.article_id, a) for a in ds.articles]
     return notes
 
 
@@ -219,21 +227,28 @@ def effective_pdp(session: Session, programs: set[str], as_of: dt.date, init_dat
     return lines, meta
 
 
+def _of_articles(session: Session, model: Any, ids: set[str], *where: Any) -> Iterable[Any]:
+    """The rows of a planner table for the articles given : filtered by the database for a perimeter (a portfolio,
+    one article), read whole only for the full reference."""
+    q = select(model).where(*where).order_by(model.article_id, model.date, model.id)
+    if len(ids) > 400:
+        return [r for r in session.scalars(q) if r.article_id in ids]
+    return session.scalars(q.where(model.article_id.in_(sorted(ids)))).all() if ids else []
+
+
 def app_entries_into_dataset(ds: Dataset, session: Session, params: EngineParams | None = None) -> None:
     """Merge the planner cells and the effective production plan into the dataset (``params`` gives the
-    simulated « today » ; the real date otherwise)."""
+    simulated « today » ; the real date otherwise).  A plan cell dated before today has expired (the engine never
+    reads it) : it is not loaded."""
     ids = {a.article_id for a in ds.articles}
-    for c in session.scalars(select(AppAdjustment)):
-        if c.article_id in ids:
-            ds.adjustments.append(AdjustCell(c.article_id, c.date, c.qty, c.note))
-    for c in session.scalars(select(AppPlanCell)):
-        if c.article_id in ids:
-            ds.plan.append(PlanCell(c.article_id, c.supplier_id or None, c.date, c.qty, c.note))
-    for f in session.scalars(select(AppCellFlag)):
-        if f.article_id in ids:
-            ds.flags.append(CellFlag(f.article_id, f.supplier_id or None, f.date, f.kind, f.qty))
-    programs = {b.program_id for b in ds.bom}
     as_of = resolve_as_of(ds, params) if params is not None else dt.date.today()
+    for c in _of_articles(session, AppAdjustment, ids):
+        ds.adjustments.append(AdjustCell(c.article_id, c.date, c.qty, c.note))
+    for c in _of_articles(session, AppPlanCell, ids, AppPlanCell.date >= as_of):
+        ds.plan.append(PlanCell(c.article_id, c.supplier_id or None, c.date, c.qty, c.note))
+    for f in _of_articles(session, AppCellFlag, ids):
+        ds.flags.append(CellFlag(f.article_id, f.supplier_id or None, f.date, f.kind, f.qty))
+    programs = {b.program_id for b in ds.bom}
     init_date = resolve_init_date(ds, as_of)
     ds.pdp, meta = effective_pdp(session, programs, as_of, init_date)
     ds.meta.update(meta)
@@ -268,27 +283,68 @@ def _cache_key(version: int, planner: str | None, article_ids: list[str] | None,
     return hashlib.sha1(json.dumps(payload, default=str, sort_keys=True).encode()).hexdigest()
 
 
+def _digest(*parts: Any) -> str:
+    return hashlib.sha1(json.dumps(parts, default=str, sort_keys=True).encode()).hexdigest()
+
+
+def article_keys(ds: Dataset, params: EngineParams) -> dict[str, str]:
+    """For each active article of the dataset, the fingerprint of **everything its calculation reads** : the state of
+    the reference tables and of the ERP facts (``data_token``), the rules and today, its weekly parameters, its
+    adjustments, plan cells and flags, and the production plan of the programmes that consume it.  Same
+    fingerprint = same result, whatever the perimeter it was computed in : a write on one article leaves the
+    calculation of the others in place."""
+    base = _digest(ds.meta.get("data_token"), dataclasses.asdict(params), (params.as_of or dt.date.today()).isoformat(),
+                   [d.isoformat() for d in ds.holidays], [d.isoformat() for d in ds.open_days])
+    lines: dict[str, list] = defaultdict(list)
+    for p in ds.pdp:
+        lines[p.program_id].append((p.week_start.isoformat(), p.qty, p.scrap_pct))
+    programs = {pid: _digest(sorted(rows)) for pid, rows in lines.items()}
+    uses: dict[str, set[str]] = defaultdict(set)
+    for b in ds.bom:
+        uses[b.article_id].add(b.program_id)
+    entries: dict[str, list] = defaultdict(list)
+    for kind, rows in (("a", ds.adjustments), ("p", ds.plan), ("f", ds.flags)):
+        for r in rows:
+            entries[r.article_id].append((kind, *dataclasses.astuple(r)))
+    return {a.article_id: _digest(base, a.article_id, a.weekly, sorted(entries.get(a.article_id, ()), key=repr),
+                                  sorted((pid, programs.get(pid, "")) for pid in uses.get(a.article_id, ())))
+            for a in ds.articles if a.active}
+
+
 def compute(ctx: AppContext, session: Session, planner: str | None = None, article_ids: list[str] | None = None,
             **param_overrides: Any) -> MrpResult:
-    """Run (or fetch from cache) the MRP for the given perimeter / parameters."""
+    """The MRP of a perimeter.  Two levels of memory : the assembled answer of the perimeter, valid for the current
+    data version ; underneath, one result **per article**, kept as long as what that article reads does not change
+    (:func:`article_keys`).  After a write, only the articles it touches are computed again."""
     params = build_params(ctx, session, **{k: v for k, v in param_overrides.items() if v is not None})
     if not params.cutoff_passed:
-        passed = cutoff_passed(erp_dataset(ctx.table).suppliers, tz=ctx.settings.timezone) if ctx.table("ref_suppliers").get("cutoff_time") is not None \
-            and ctx.table("ref_suppliers")["cutoff_time"].astype(str).str.strip().any() else ()
-        if passed:
-            params = params.copy_with(cutoff_passed=passed)
+        sups = ctx.table("ref_suppliers")
+        if sups.get("cutoff_time") is not None and sups["cutoff_time"].astype(str).str.strip().any():
+            passed = cutoff_passed(ctx.dataset().suppliers, tz=ctx.settings.timezone)
+            if passed:
+                params = params.copy_with(cutoff_passed=passed)
     key = _cache_key(ctx.sync_version(session), planner, article_ids, params)
-    cached = ctx.cache_get(key)
+    cached = ctx.result_get(key)
     if cached is not None:
         return cached
     t0 = time.perf_counter()
-    ds = erp_dataset(ctx.table, planner=planner, article_ids=article_ids, holidays=ctx.settings.holiday_dates)
+    ds = ctx.dataset(planner=planner, article_ids=article_ids, holidays=ctx.settings.holiday_dates)
     app_entries_into_dataset(ds, session, params)
     notes = apply_weekly_overrides(ds, session.scalars(select(ParamOverride).where(ParamOverride.scope == "article_week")).all())
-    result = run_mrp(ds, params)
+    keys = article_keys(ds, params)
+    known = {}
+    for aid, k in keys.items():
+        hit = ctx.cache_get("article:" + k)
+        if hit is not None:
+            known[aid] = hit
+    result = run_mrp(ds, params, known=known)
+    for aid, ar in result.articles.items():
+        if aid not in known and aid in keys:
+            ctx.cache_set("article:" + keys[aid], ar, size=article_size(ar))
     result.diagnostics.extend(notes)
-    result.diagnostics.append(f"calcul {len(result.articles)} articles en {1000 * (time.perf_counter() - t0):.0f} ms")
-    ctx.cache_set(key, result)
+    result.diagnostics.append(f"calcul {len(result.articles) - len(known)} article(s) sur {len(result.articles)} en "
+                              f"{1000 * (time.perf_counter() - t0):.0f} ms")
+    ctx.result_set(key, result)
     return result
 
 

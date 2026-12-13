@@ -30,10 +30,9 @@ def _out(session: Session, v: PdpVersion) -> S.PdpVersionOut:
 
 def _frame(ctx: AppContext, session: Session):
     """Dataset with the effective PDP, the reference day, the current Monday and the point zero."""
-    from ...data.assembler import erp_dataset
     from ...engine.calendar import iso_week_monday
     from ...engine.runner import resolve_as_of, resolve_init_date
-    ds = erp_dataset(ctx.table)
+    ds = ctx.dataset()
     params = mrp_service.build_params(ctx, session)
     mrp_service.app_entries_into_dataset(ds, session, params)
     as_of = resolve_as_of(ds, params)
@@ -212,10 +211,9 @@ def save_scrap(body: S.PdpScrapIn, request: Request, response: Response, ctx: Ap
     material.  The rate is **dated on the current week's Monday** : it applies to the current and the
     following weeks, the weeks before keep the rate they had."""
     access.require_pdp()
-    from ...data.assembler import erp_dataset
     from ...engine.calendar import iso_week_monday
     from ...engine.runner import resolve_as_of
-    ds = erp_dataset(ctx.table)
+    ds = ctx.dataset()
     if body.program_id not in {p.program_id for p in ds.programs}:
         raise HTTPException(422, f"Programme inconnu : {body.program_id}")
     monday = iso_week_monday(resolve_as_of(ds, mrp_service.build_params(ctx, session)))

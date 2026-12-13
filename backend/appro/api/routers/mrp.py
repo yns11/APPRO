@@ -9,7 +9,6 @@ from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ...data.assembler import erp_dataset
 from ...data.store import ParamOverride
 from ...engine.calendar import iso_week_label, iso_week_monday
 from ...engine.models import WEEKLY_FIELDS
@@ -88,7 +87,7 @@ def projection(article_id: str, granularity: Literal["default", "day", "week"] =
     if ar is None:
         raise HTTPException(404, f"Article inconnu : {article_id}")
     return json_response(P.projection_out(ar, result, granularity, _supplier_names(ctx), _programs_for(ctx, article_id, result),
-                                          suppliers=_suppliers(ds := erp_dataset(ctx.table)), transports=transports_by_order(session, ds)))
+                                          suppliers=_suppliers(ds := ctx.dataset()), transports=transports_by_order(session, ds)))
 
 
 @router.get("/articles/{article_id}/delivery-plan", response_model=S.DeliveryPlanResponse)
@@ -124,7 +123,7 @@ def grid(planner: str | None = None, article_ids: list[str] | None = Query(None)
     total = len(arts)
     page_arts = arts[(page - 1) * page_size: page * page_size]
     return json_response(P.grid_out(result, granularity, names, _programs_of(ctx), articles=page_arts,
-                                    total=total, page=page, page_size=page_size, suppliers=_suppliers(ds := erp_dataset(ctx.table)), transports=transports_by_order(session, ds)))
+                                    total=total, page=page, page_size=page_size, suppliers=_suppliers(ds := ctx.dataset()), transports=transports_by_order(session, ds)))
 
 
 def _select_articles(ctx: AppContext, session: Session, planner: str | None, article_ids: list[str] | None, program_id: str | None,
@@ -191,7 +190,7 @@ def weekly_params(article_id: str, weeks: int = Query(26, ge=1, le=104), ctx: Ap
     """Stock-policy parameters per ISO week from the reference week (article values, weekly overrides).
     The calendar runs at least ``weeks`` weeks and up to the last week of the effective PDP and to the end
     of the horizon, whichever is later."""
-    ds = erp_dataset(ctx.table, article_ids=[article_id])
+    ds = ctx.dataset(article_ids=[article_id])
     if not ds.articles:
         raise HTTPException(404, f"Article inconnu : {article_id}")
     params = mrp_service.build_params(ctx, session)

@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...data import reference
-from ...data.assembler import calendar_sets, erp_dataset
+from ...data.assembler import calendar_sets
 from ...data.schemas import schedule_of
 from ...data.store import OtdClosing
 from ...engine.calendar import WorkCalendar
@@ -27,7 +27,7 @@ router = APIRouter(tags=["performance"])
 
 
 def _frame(ctx: AppContext, session: Session, planner: str | None, article_id: str | None = None):
-    ds = erp_dataset(ctx.table, planner=planner, article_ids=[article_id] if article_id else None, holidays=ctx.settings.holiday_dates)
+    ds = ctx.dataset(planner=planner, article_ids=[article_id] if article_id else None, holidays=ctx.settings.holiday_dates)
     params = mrp_service.build_params(ctx, session)
     as_of = resolve_as_of(ds, params)
     calendar = WorkCalendar.from_spec(params.working_weekdays, ds.holidays, ds.open_days)

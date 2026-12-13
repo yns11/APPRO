@@ -98,8 +98,10 @@ def resolve_init_date(dataset: Dataset, as_of: dt.date) -> dt.date:
 
 
 def run_mrp(dataset: Dataset, params: EngineParams | None = None,
-            article_ids: list[str] | None = None) -> MrpResult:
-    """Run the full computation for the articles of the dataset (or a subset)."""
+            article_ids: list[str] | None = None, known: dict[str, ArticleResult] | None = None) -> MrpResult:
+    """Run the full computation for the articles of the dataset (or a subset).  ``known`` : results already computed
+    from the very same inputs (the caller answers for that) : those articles are taken as they are, the others are
+    computed ; the programme impact covers them all."""
     params = params or EngineParams()
     calendar = WorkCalendar.from_spec(params.working_weekdays, dataset.holidays, dataset.open_days)
     as_of = resolve_as_of(dataset, params)
@@ -166,6 +168,9 @@ def run_mrp(dataset: Dataset, params: EngineParams | None = None,
 
     for article in selected:
         aid = article.article_id
+        if known is not None and aid in known:
+            results[aid] = known[aid]
+            continue
         notes: list[str] = []
         demand = demand_eff.get(aid, np.zeros(n))
         dplan = demand_plan.get(aid, np.zeros(n))

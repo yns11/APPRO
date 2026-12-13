@@ -10,7 +10,6 @@ import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..data.assembler import erp_dataset
 from ..data.schemas import FACT_TABLES
 from ..data.store import ErpSyncLog, PdpLine
 from ..engine.calendar import WorkCalendar, iso_week_label, iso_week_monday
@@ -103,7 +102,7 @@ def plant_calendar(ctx: AppContext, session: Session, weeks: int = 26) -> dict[s
     days, and the supplier / carrier / dock closures of the table (per supplier) for the screens."""
     params = mrp_service.build_params(ctx, session)
     today = params.as_of or dt.date.today()
-    ds = erp_dataset(ctx.table, holidays=ctx.settings.holiday_dates)
+    ds = ctx.dataset(holidays=ctx.settings.holiday_dates)
     since = today - dt.timedelta(days=7)
     closures = sorted(d for d in ds.holidays if d >= since)
     config = set(ctx.settings.holiday_dates)
@@ -142,7 +141,7 @@ def adherence(ctx: AppContext, session: Session, weeks: int = 12, bucket: str = 
     * suggested ``demand_days`` : the first weekday (Mon = 1 … Fri = 5) where the cumulated real share
       of the week reaches 75 %, 5 when it is Thursday or Friday.
     Articles in ``plan`` consumption source are excluded (their past *is* the plan) ; derived ones are flagged."""
-    ds = erp_dataset(ctx.table, planner=planner, article_ids=[article_id] if article_id else None, holidays=ctx.settings.holiday_dates)
+    ds = ctx.dataset(planner=planner, article_ids=[article_id] if article_id else None, holidays=ctx.settings.holiday_dates)
     params = mrp_service.build_params(ctx, session)
     mrp_service.app_entries_into_dataset(ds, session, params)
     as_of = params.as_of or dt.date.today()

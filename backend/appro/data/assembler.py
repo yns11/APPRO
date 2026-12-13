@@ -1,6 +1,11 @@
-"""Build an engine :class:`Dataset` from the canonical frames (reference + ERP facts)."""
+"""Build an engine :class:`Dataset` from the canonical frames (reference + ERP facts).
+
+Building it walks every row of every fact table : the application does it **once** per state of the data
+(:meth:`appro.services.context.AppContext.dataset`) and serves each perimeter as a view of that full dataset
+(:func:`perimeter_view`), never from the frames again."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 from typing import Callable, Iterable
 
@@ -234,3 +239,50 @@ def erp_dataset(source, planner: str | None = None, article_ids: list[str] | Non
                    consumption=consumption, desadv=desadv, orders=orders, receipts=receipts, stock=list(stock.values()),
                    holidays=sorted(set(holidays or []) | plant_closed), open_days=sorted(plant_open - set(holidays or [])),
                    prices=prices, erp_stock=erp_stock)
+
+
+#: record lists of a dataset that hold one article per record : filtered by a perimeter
+_BY_ARTICLE = ("links", "bom", "orders", "receipts", "desadv", "erp_stock", "stock")
+
+
+class ArticleIndex:
+    """The records of a full dataset per article, built at the first single-article request : the page of one
+    article then costs its own rows, not a walk through every table."""
+
+    def __init__(self, full: Dataset) -> None:
+        self.by: dict[str, dict[str, list]] = {name: {} for name in (*_BY_ARTICLE, "consumption")}
+        for name, groups in self.by.items():
+            for r in getattr(full, name):
+                groups.setdefault(r.article_id, []).append(r)
+
+
+def perimeter_view(full: Dataset, planner: str | None = None, article_ids: list[str] | None = None,
+                   index: ArticleIndex | None = None) -> Dataset:
+    """The dataset of one perimeter (a planner's articles, some articles) taken from the **full** one : the very
+    records :func:`erp_dataset` would build for that perimeter, in the same order, without reading the frames.
+    The lists and records are shared with the full dataset : never modify them (:func:`working_copy`)."""
+    if not planner and not article_ids:
+        return full
+    arts = full.articles
+    if planner:
+        arts = [a for a in arts if str(a.planner or "").upper() == planner.upper()]
+    if article_ids:
+        wanted = set(article_ids)
+        arts = [a for a in arts if a.article_id in wanted]
+    ids = {a.article_id for a in arts}
+    source_ids = {src for a in arts for src, _c in a.derived_terms}
+    if index is not None and len(ids) == 1 and not source_ids:
+        aid = next(iter(ids))
+        parts = {name: list(index.by[name].get(aid, ())) for name in (*_BY_ARTICLE, "consumption")}
+    else:
+        parts = {name: [r for r in getattr(full, name) if r.article_id in ids] for name in _BY_ARTICLE}
+        keep = ids | source_ids
+        parts["consumption"] = [r for r in full.consumption if r.article_id in keep]
+    return dataclasses.replace(full, articles=arts, prices={a: p for a, p in full.prices.items() if a in ids}, **parts)
+
+
+def working_copy(ds: Dataset, token: tuple = ()) -> Dataset:
+    """A dataset a request may complete (planner cells, production plan, flags) : the records stay shared with the
+    cached one, the lists a caller fills or replaces are its own.  ``meta["data_token"]`` names the state of the
+    tables the records come from (the calculation of an article is kept under it)."""
+    return dataclasses.replace(ds, articles=list(ds.articles), adjustments=[], plan=[], flags=[], pdp=[], meta={"data_token": token})

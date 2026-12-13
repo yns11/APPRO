@@ -15,7 +15,6 @@ from sqlalchemy.orm import Session
 
 from ... import __version__
 from ...data import reference
-from ...data.assembler import erp_dataset
 from ...data.schemas import REFERENCE_TABLES, SCHEDULE_DAYS, TABLES, normalise_hour, schedule_of
 from ...data.store import REF_MODELS, ParamOverride, audit
 from ...engine.models import DatasetError, EngineParams
@@ -77,7 +76,7 @@ FIXED_RULES: list[tuple[str, str]] = [
 def config(ctx: AppContext = Depends(ctx_dep), session: Session = Depends(session_dep), user: str = Depends(current_user),
            access: Access = Depends(access_dep)):
     params = mrp_service.build_params(ctx, session)
-    ds = erp_dataset(ctx.table)
+    ds = ctx.dataset()
     planners = sorted({a.planner for a in ds.articles if a.planner})
     mine = next((p for p in planners if access.name and p.upper() == access.name.upper()), None)
     as_of = resolve_as_of(ds, params)
@@ -388,13 +387,13 @@ async def import_table(name: str, response: Response, file: UploadFile = File(..
 # --- typed views used by the screens
 @router.get("/reference/articles", response_model=list[S.ArticleRef])
 def articles(planner: str | None = None, ctx: AppContext = Depends(ctx_dep)):
-    ds = erp_dataset(ctx.table, planner=planner)
+    ds = ctx.dataset(planner=planner)
     return [S.ArticleRef(**{k: getattr(a, k) for k in S.ArticleRef.model_fields}) for a in ds.articles]
 
 
 @router.get("/reference/links", response_model=list[S.LinkRef])
 def links(article_id: str | None = None, supplier_id: str | None = None, ctx: AppContext = Depends(ctx_dep)):
-    ds = erp_dataset(ctx.table, article_ids=[article_id] if article_id else None)
+    ds = ctx.dataset(article_ids=[article_id] if article_id else None)
     names = {s.supplier_id: s.name for s in ds.suppliers}
     sups = {s.supplier_id: s for s in ds.suppliers}
     out = [S.LinkRef(article_id=l.article_id, supplier_id=l.supplier_id, supplier_name=names.get(l.supplier_id, ""),

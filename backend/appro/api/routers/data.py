@@ -14,7 +14,6 @@ from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from ...data.assembler import erp_dataset
 from ...data.reference import HEADER_FILL, HEADER_FONT
 from ...services import data_service, mrp_service
 from ...services.context import AppContext
@@ -72,7 +71,7 @@ def _names(ctx: AppContext) -> dict[str, str]:
 def supplier_detail(supplier_id: str, ctx: AppContext = Depends(ctx_dep), session: Session = Depends(session_dep)):
     """Everything about one supplier : record, linked articles with their sourcing rule and current
     situation, the supply flows of the day restricted to the supplier, the upcoming firm orders."""
-    ds = erp_dataset(ctx.table)
+    ds = ctx.dataset()
     sup = next((s for s in ds.suppliers if s.supplier_id == supplier_id), None)
     if sup is None:
         raise HTTPException(404, f"Fournisseur inconnu : {supplier_id}")

@@ -10,7 +10,6 @@ import datetime as dt
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from ...data.assembler import erp_dataset
 from ...engine.runner import resolve_as_of
 from ...services import mrp_service
 from ...services import transports as T
@@ -33,7 +32,7 @@ def overview(supplier_id: list[str] | None = Query(None), ctx: AppContext = Depe
         sids = list(supplier_id)
     else:
         raise HTTPException(403, "Espace fournisseur : réservé aux contacts transport des fournisseurs (aperçu : manager ou administrateur avec supplier_id)")
-    ds = erp_dataset(ctx.table)
+    ds = ctx.dataset()
     as_of = resolve_as_of(ds, mrp_service.build_params(ctx, session))
     sups = [s for s in ds.suppliers if s.supplier_id in sids]
     names = {s.supplier_id: s.name for s in ds.suppliers}

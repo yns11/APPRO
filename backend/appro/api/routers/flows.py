@@ -7,7 +7,6 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from ...data.assembler import erp_dataset
 from ...services import mrp_service
 from ...services.context import AppContext
 from .. import presenters as P
@@ -32,7 +31,7 @@ def flows(planner: str | None = None, ctx: AppContext = Depends(ctx_dep), sessio
     or processed without entry journal), à réceptionner (firm slots due today), reçu (receipts of the
     day), en retard (supplier backlog), à valider (registered receipts waiting for validation)."""
     result = mrp_service.compute(ctx, session, planner=planner)
-    ds = erp_dataset(ctx.table, planner=planner)
+    ds = ctx.dataset(planner=planner)
     return json_response(P.flows_out(result, ds, _names(ctx), planner).model_dump(mode="json"))
 
 
@@ -45,7 +44,7 @@ def search(kind: Literal["receipts", "orders", "desadv"] = "receipts", q: str | 
     """Search page : one kind of line at a time, free text (« ; » = or) over every text field, date range ;
     ``link`` keeps the lines whose article ↔ supplier link is active (« flux actif ») or not (« flux inactif ») ;
     ``order`` (receipts) keeps the open orders, the declared closed orders, or the receipts that do not count."""
-    ds = erp_dataset(ctx.table, planner=planner, article_ids=[article_id] if article_id else None)
+    ds = ctx.dataset(planner=planner, article_ids=[article_id] if article_id else None)
     rows = P.search_rows(ds, _names(ctx), kind)
     if supplier_id:
         rows = [r for r in rows if (r.get("supplier_id") or "") == supplier_id]

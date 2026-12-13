@@ -101,6 +101,9 @@ class ErpSyncLog(Base):
     synced_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow)
     source: Mapped[str] = mapped_column(String(255), default="")
     run_id: Mapped[str] = mapped_column(String(80), default="")
+    #: fingerprint of the content the job last copied : the job skips a table whose source did not change, the
+    #: application reloads a mirror table only when this value moves (NULL : written by an older job)
+    content_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 # =============================================================================
