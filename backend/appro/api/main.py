@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .. import __version__
+from .. import __version__, timing
 from ..config import get_settings
 from ..engine.models import DatasetError
 from .routers import actions, data, entries, files, flows, help, mrp, pdp, performance, portal, reference, transports
@@ -29,13 +32,19 @@ async def lifespan(app: FastAPI):
     finds the ``erp_*`` tables.  A failure is logged and retried at the first request (``/api/health``
     then names the cause instead of the application refusing to start)."""
     try:
+        from ..data.store import purge_audit
         from ..services.context import get_context
         from ..services.mrp_service import purge_orphan_overrides
         ctx = get_context()
         with ctx.session() as session:
             n = purge_orphan_overrides(session)
+            old = purge_audit(session, ctx.settings.audit_retention_days)
         if n:
             logging.getLogger("appro").info("Paramètres d'une version antérieure supprimés : %d", n)
+        if old:
+            logging.getLogger("appro").info("Journal d'audit : %d ligne(s) de plus de %d jours supprimée(s)", old, ctx.settings.audit_retention_days)
+        if ctx.settings.prewarm:
+            ctx.start_warmer()
     except Exception:  # pragma: no cover - needs a broken database
         logging.getLogger("appro").exception("Initialisation différée : la base n'est pas joignable au démarrage")
     yield
@@ -65,6 +74,7 @@ def create_app() -> FastAPI:
             out["source"] = ctx.source.describe()
             out["reference_rows"] = int(len(ctx.table("ref_articles")))
             out["cache"] = ctx.cache_stats()
+            out["timings"] = timing.summary()
         except Exception as exc:  # the diagnostic must answer even when the database is down
             logging.getLogger("appro").warning("Santé dégradée : %s: %s", type(exc).__name__, exc)
             out["status"] = "degraded"
@@ -84,9 +94,10 @@ def create_app() -> FastAPI:
         if path.startswith("/api/") and not any(path.startswith(p) for p in SUPPLIER_PATHS):
             try:
                 from ..services.context import get_context
-                from .deps import access_dep, current_user
-                ctx = get_context()
-                access = access_dep(ctx, current_user(request))
+                from .deps import current_user, user_access
+                # in a worker thread : reading the rights may query the database, the event loop must stay free
+                access = await run_in_threadpool(lambda: user_access(get_context(), current_user(request)))
+                request.state.access = access      # the route takes it from here instead of resolving it again
             except Exception as exc:  # rights cannot be determined : refuse rather than let through
                 logging.getLogger("appro").warning("Droits indéterminables sur %s : %s", path, type(exc).__name__)
                 return JSONResponse(status_code=403, content={"detail": "Droits indéterminables pour le moment : réessayez dans un instant"})
@@ -101,6 +112,24 @@ def create_app() -> FastAPI:
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.middleware("http")
+    async def timed(request: Request, call_next):
+        """Duration and number of SQL statements of every API call : ``Server-Timing`` header, slow calls logged,
+        percentiles per route in ``/api/health``."""
+        if not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        statements = timing.begin()
+        t0 = time.perf_counter()
+        response = await call_next(request)
+        ms = 1000 * (time.perf_counter() - t0)
+        route = getattr(request.scope.get("route"), "path", None) or request.url.path
+        timing.record(f"{request.method} {route}", ms, statements[0], float(settings.slow_request_ms))
+        response.headers["Server-Timing"] = f'app;dur={ms:.1f}, sql;desc="{statements[0]} req"'
+        return response
+
+    # large JSON answers (a page of the supply table weighs more than 1 MB) travel compressed
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
     @app.exception_handler(DatasetError)
     async def dataset_error(request: Request, exc: DatasetError):

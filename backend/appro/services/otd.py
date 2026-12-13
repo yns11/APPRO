@@ -229,7 +229,7 @@ class OtdData:
         return 4096 + 400 * len(self.lines) + 80 * len(self.bls) + 120 * sum(len(v) for v in self.receipts.values())
 
 
-def cache_key(version: int, as_of: dt.date, params: EngineParams, holidays: Iterable[dt.date], open_days: Iterable[dt.date]) -> str:
+def cache_key(version: Any, as_of: dt.date, params: EngineParams, holidays: Iterable[dt.date], open_days: Iterable[dt.date]) -> str:
     payload = (version, as_of.isoformat(), params.working_weekdays, params.otd_weight_qty, params.otd_weight_punctuality, params.otd_weight_desadv,
                params.otd_band1_days, params.otd_band1_score, params.otd_band2_days, params.otd_band2_score,
                sorted(d.isoformat() for d in holidays), sorted(d.isoformat() for d in open_days))

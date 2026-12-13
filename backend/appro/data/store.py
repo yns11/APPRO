@@ -32,6 +32,7 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    delete,
     event,
     text,
 )
@@ -177,6 +178,9 @@ class PdpVersion(Base):
 
 class PdpLine(Base):
     __tablename__ = "app_pdp_lines"
+    # the effective plan looks for « the versions that hold this week » : without this index it read every line of
+    # every version ever saved (each save copies the whole plan)
+    __table_args__ = (Index("ix_app_pdp_lines_week_version", "week_start", "version_id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     version_id: Mapped[str] = mapped_column(ForeignKey("app_pdp_versions.id"), index=True)
     program_id: Mapped[str] = mapped_column(String(40), index=True)
@@ -798,11 +802,14 @@ def init_store(engine, schema: str | None = None) -> sessionmaker[Session]:
     """Create / upgrade the application schema, **once at a time** : the whole sequence runs under a
     database lock so that several worker processes starting together do not run the same DDL, and the
     one-shot data fixes are journalised and never replayed."""
+    from ..timing import watch
+    watch(engine)          # every statement is counted for the request that runs it (Server-Timing, /api/health)
     ensure_schema(engine, schema)
     with migration_lock(engine):
         ensure_columns(engine)
         retire_columns(engine)
         Base.metadata.create_all(engine)
+        ensure_indexes(engine)
         run_data_migrations(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
     with factory() as session:
@@ -813,6 +820,35 @@ def init_store(engine, schema: str | None = None) -> sessionmaker[Session]:
 
 
 DATA_VERSION_KEY = "data_version"
+
+
+def ensure_indexes(engine) -> list[str]:
+    """Create the indexes a newer version declares on tables that already exist (``create_all`` only creates the
+    indexes of the tables it creates).  Returns the names created."""
+    from sqlalchemy import inspect
+    inspector = inspect(engine)
+    made: list[str] = []
+    for table in Base.metadata.sorted_tables:
+        if not inspector.has_table(table.name):
+            continue
+        present = {i["name"] for i in inspector.get_indexes(table.name)}
+        for index in table.indexes:
+            if index.name and index.name not in present:
+                index.create(engine, checkfirst=True)
+                made.append(index.name)
+    if made:
+        log.info("Index créés sur les tables existantes : %s", ", ".join(made))
+    return made
+
+
+def purge_audit(session: Session, keep_days: int) -> int:
+    """Delete the rows of the audit journal older than ``keep_days`` (0 : keep everything).  Returns their number."""
+    if keep_days <= 0:
+        return 0
+    limit = utcnow() - dt.timedelta(days=int(keep_days))
+    n = int(session.execute(delete(AuditLog).where(AuditLog.ts < limit)).rowcount or 0)
+    session.commit()
+    return n
 
 
 def read_data_version(session: Session) -> int:

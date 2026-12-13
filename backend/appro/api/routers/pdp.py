@@ -19,10 +19,17 @@ from ..deps import access_dep, ctx_dep, current_user, session_dep
 router = APIRouter(prefix="/api/pdp", tags=["pdp"])
 
 
-def _out(session: Session, v: PdpVersion) -> S.PdpVersionOut:
-    stats = session.execute(select(func.count(PdpLine.id), func.count(func.distinct(PdpLine.program_id)),
-                                   func.min(PdpLine.week_start), func.max(PdpLine.week_start))
-                            .where(PdpLine.version_id == v.id)).one()
+def _stats(session: Session, version_id: str | None = None) -> dict[str, tuple]:
+    """Lines, programmes, first and last week of each version (of one version), in **one** query."""
+    q = select(PdpLine.version_id, func.count(PdpLine.id), func.count(func.distinct(PdpLine.program_id)),
+               func.min(PdpLine.week_start), func.max(PdpLine.week_start)).group_by(PdpLine.version_id)
+    if version_id is not None:
+        q = q.where(PdpLine.version_id == version_id)
+    return {r[0]: tuple(r[1:]) for r in session.execute(q)}
+
+
+def _out(session: Session, v: PdpVersion, stats: dict[str, tuple] | None = None) -> S.PdpVersionOut:
+    stats = (stats if stats is not None else _stats(session, v.id)).get(v.id, (0, 0, None, None))
     return S.PdpVersionOut(id=v.id, name=v.name, source_file=v.source_file, note=v.note, active=v.active,
                            imported_by=v.imported_by, imported_at=v.imported_at, line_count=stats[0], programs=stats[1],
                            first_week=stats[2], last_week=stats[3])
@@ -257,7 +264,8 @@ def save_order(body: S.PdpOrderIn, response: Response, ctx: AppContext = Depends
 
 @router.get("/versions", response_model=list[S.PdpVersionOut])
 def versions(session: Session = Depends(session_dep)):
-    return [_out(session, v) for v in session.scalars(select(PdpVersion).order_by(PdpVersion.imported_at.desc())).all()]
+    stats = _stats(session)
+    return [_out(session, v, stats) for v in session.scalars(select(PdpVersion).order_by(PdpVersion.imported_at.desc())).all()]
 
 
 @router.post("/import", response_model=S.ImportReport, status_code=201)

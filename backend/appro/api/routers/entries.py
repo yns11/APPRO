@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -44,13 +44,25 @@ def _one_article(cells) -> str | None:
     return ids.pop() if len(ids) == 1 else None
 
 
+def _scoped(q, model, article_id: str | None, article_ids: list[str] | None, date_from: dt.date | None):
+    """Restrict a list of planner rows to one article, to the articles of a page, from a first day."""
+    if article_id:
+        q = q.where(model.article_id == article_id)
+    if article_ids:
+        q = q.where(model.article_id.in_(article_ids[:500]))
+    if date_from:
+        q = q.where(model.date >= date_from)
+    return q
+
+
 # ---------------------------------------------------------------- adjustments
 @router.get("/adjustments", response_model=list[S.AdjustmentOut])
-def list_adjustments(article_id: str | None = None, session: Session = Depends(session_dep)):
-    q = select(AppAdjustment).order_by(AppAdjustment.article_id, AppAdjustment.date)
-    if article_id:
-        q = q.where(AppAdjustment.article_id == article_id)
-    return session.scalars(q).all()
+def list_adjustments(article_id: str | None = None, article_ids: list[str] | None = Query(None), date_from: dt.date | None = None,
+                     session: Session = Depends(session_dep)):
+    """``article_ids`` / ``date_from`` : the articles and the first day a screen shows (the supply table asks for its
+    page, never for every adjustment ever typed)."""
+    return session.scalars(_scoped(select(AppAdjustment).order_by(AppAdjustment.article_id, AppAdjustment.date), AppAdjustment,
+                                   article_id, article_ids, date_from)).all()
 
 
 @router.put("/adjustments", response_model=S.AdjustmentOut | None)
@@ -113,12 +125,11 @@ def delete_adjustment(cell_id: str, response: Response, ctx: AppContext = Depend
 
 # ---------------------------------------------------------------- plan cells
 @router.get("/plan", response_model=list[S.PlanCellOut])
-def list_plan_cells(article_id: str | None = None, session: Session = Depends(session_dep)):
+def list_plan_cells(article_id: str | None = None, article_ids: list[str] | None = Query(None), date_from: dt.date | None = None,
+                    session: Session = Depends(session_dep)):
     """Typed plan cells (the ERP quantities are not stored)."""
-    q = select(AppPlanCell).order_by(AppPlanCell.article_id, AppPlanCell.date)
-    if article_id:
-        q = q.where(AppPlanCell.article_id == article_id)
-    return session.scalars(q).all()
+    return session.scalars(_scoped(select(AppPlanCell).order_by(AppPlanCell.article_id, AppPlanCell.date), AppPlanCell,
+                                   article_id, article_ids, date_from)).all()
 
 
 @router.post("/adjustments/calibrate", response_model=S.CalibrateOut)
@@ -233,11 +244,10 @@ def delete_plan_cell(cell_id: str, response: Response, ctx: AppContext = Depends
 
 # ---------------------------------------------------------------- cell flags (clicks on read-only cells)
 @router.get("/flags", response_model=list[S.FlagOut])
-def list_flags(article_id: str | None = None, kind: str | None = None, session: Session = Depends(session_dep)):
+def list_flags(article_id: str | None = None, kind: str | None = None, article_ids: list[str] | None = Query(None),
+               date_from: dt.date | None = None, session: Session = Depends(session_dep)):
     """Ignored firm-order days and refused CBN proposals."""
-    q = select(AppCellFlag).order_by(AppCellFlag.article_id, AppCellFlag.date)
-    if article_id:
-        q = q.where(AppCellFlag.article_id == article_id)
+    q = _scoped(select(AppCellFlag).order_by(AppCellFlag.article_id, AppCellFlag.date), AppCellFlag, article_id, article_ids, date_from)
     if kind:
         q = q.where(AppCellFlag.kind == kind)
     return session.scalars(q).all()

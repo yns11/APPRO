@@ -87,7 +87,7 @@ def projection(article_id: str, granularity: Literal["default", "day", "week"] =
     if ar is None:
         raise HTTPException(404, f"Article inconnu : {article_id}")
     return json_response(P.projection_out(ar, result, granularity, _supplier_names(ctx), _programs_for(ctx, article_id, result),
-                                          suppliers=_suppliers(ds := ctx.dataset()), transports=transports_by_order(session, ds)))
+                                          suppliers=_suppliers(ds := ctx.dataset()), transports=transports_by_order(session, ds, [article_id])))
 
 
 @router.get("/articles/{article_id}/delivery-plan", response_model=S.DeliveryPlanResponse)
@@ -123,7 +123,8 @@ def grid(planner: str | None = None, article_ids: list[str] | None = Query(None)
     total = len(arts)
     page_arts = arts[(page - 1) * page_size: page * page_size]
     return json_response(P.grid_out(result, granularity, names, _programs_of(ctx), articles=page_arts,
-                                    total=total, page=page, page_size=page_size, suppliers=_suppliers(ds := ctx.dataset()), transports=transports_by_order(session, ds)))
+                                    total=total, page=page, page_size=page_size, suppliers=_suppliers(ds := ctx.dataset()),
+                                    transports=transports_by_order(session, ds, [r.article.article_id for r in page_arts])))
 
 
 def _select_articles(ctx: AppContext, session: Session, planner: str | None, article_ids: list[str] | None, program_id: str | None,

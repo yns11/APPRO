@@ -10,7 +10,7 @@ from typing import Any
 import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ... import __version__
@@ -189,7 +189,7 @@ def tables(session: Session = Depends(session_dep)):
     out = []
     for name in REFERENCE_TABLES:
         t = TABLES[name]
-        n = len(session.scalars(select(REF_MODELS[name])).all())
+        n = int(session.scalar(select(func.count()).select_from(REF_MODELS[name])) or 0)
         out.append(S.RefTableInfo(name=name, label=t.label, description=t.description, key=list(t.key), rows=n,
                                   columns=[S.RefColumn(name=c.name, label=c.label, type=c.type, key=c.name in t.key,
                                                        required=c.required or c.name in t.key, description=c.description)

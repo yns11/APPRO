@@ -289,6 +289,33 @@ class AppContext:
             return working_copy(view, token)
 
 
+    # ---- background warm-up : the first request after a change of the data should not pay for the reload
+    def warm(self) -> None:
+        """Bring the frames and the full dataset up to date (the holidays of the configuration : the variant the
+        calculation uses)."""
+        self.dataset(holidays=self.settings.holiday_dates)
+
+    def start_warmer(self, period: float = 20.0) -> threading.Thread:
+        """A daemon thread that keeps the dataset ready : once at start-up, then whenever the data version moves
+        (a write, a synchronisation of the ERP mirror).  The users then find the dataset built ; a request that
+        arrives during a rebuild waits for it (one build at a time) instead of starting its own."""
+        def loop() -> None:
+            seen: int | None = None
+            while True:
+                try:
+                    v = self.sync_version()
+                    if v != seen:
+                        self.warm()
+                        seen = v
+                except Exception as exc:      # the database is away : try again at the next round
+                    log.warning("Préchauffage différé : %s: %s", type(exc).__name__, exc)
+                time.sleep(period)
+
+        thread = threading.Thread(target=loop, name="appro-warmer", daemon=True)
+        thread.start()
+        return thread
+
+
 #: every table :func:`appro.data.assembler.erp_dataset` reads : the dataset stands as long as none of them moved
 DATASET_TABLES = ("ref_articles", "ref_consumption_terms", "ref_delivery_schedule", "ref_suppliers", "ref_calendars",
                   "ref_article_suppliers", "ref_programs", "ref_bom", "ref_closed_orders", "fct_stock",

@@ -19,9 +19,7 @@ def list_actions(user: str | None = None, article_id: str | None = None, mine: b
                  access: Access = Depends(access_dep)):
     """The actions of the last 7 days, newest first, with their state and – when a touched row has been
     changed since – « modifié depuis par X »."""
-    out = actions.list_actions(session, actor, access.is_admin, user=user, article_id=article_id, mine=mine, limit=limit)
-    session.commit()     # the purge
-    return out
+    return actions.list_actions(session, actor, access.is_admin, user=user, article_id=article_id, mine=mine, limit=limit)
 
 
 def _run(fn, ctx: AppContext, session: Session, actor: str, access: Access, kind: str) -> S.ActionResultOut:

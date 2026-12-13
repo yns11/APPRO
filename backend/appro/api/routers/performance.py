@@ -36,22 +36,29 @@ def _frame(ctx: AppContext, session: Session, planner: str | None, article_id: s
 
 
 def _otd_data(ctx: AppContext, session: Session) -> tuple[otd.OtdData, EngineParams]:
-    """The evaluated lines of the whole data set, computed once per data version (and per day) and cached."""
+    """The evaluated lines of the whole data set, computed once per **state of the tables they read** (ERP orders,
+    receipts and DESADV, suppliers, delivery days, links, articles, calendars), per day and per OTD rule, and cached :
+    a cell typed in the supply table does not rebuild them."""
     params = mrp_service.build_params(ctx, session)
     as_of = params.as_of or dt.date.today()
-    closed, opened, _by_sup = calendar_sets(ctx.table("ref_calendars").to_dict("records"), [])
+    token, frames = ctx.snapshot(*OTD_TABLES)
+    closed, opened, _by_sup = calendar_sets(frames["ref_calendars"].to_dict("records"), [])
     holidays = set(ctx.settings.holiday_dates) | closed
-    key = otd.cache_key(ctx.sync_version(session), as_of, params, holidays, opened)
+    key = otd.cache_key(token, as_of, params, holidays, opened)
     data = ctx.cache_get(key)
     if data is None:
         cal = WorkCalendar.from_spec(params.working_weekdays, holidays, opened)
-        schedule = schedule_of(ctx.table("ref_delivery_schedule").to_dict("records"))
-        sups = ctx.table("ref_suppliers").copy()
+        schedule = schedule_of(frames["ref_delivery_schedule"].to_dict("records"))
+        sups = frames["ref_suppliers"].copy()
         sups["delivery_weekdays"] = [",".join(str(d) for d in sorted(schedule[sid])) if sid in schedule else "1,2,3,4,5" for sid in sups["supplier_id"]]
-        data = otd.build(ctx.table("fct_purchase_orders"), ctx.table("fct_receipts"), ctx.table("fct_desadv"), sups,
-                         ctx.table("ref_article_suppliers"), ctx.table("ref_articles"), cal, as_of, params)
+        data = otd.build(frames["fct_purchase_orders"], frames["fct_receipts"], frames["fct_desadv"], sups,
+                         frames["ref_article_suppliers"], frames["ref_articles"], cal, as_of, params)
         ctx.cache_set(key, data, size=data.size())
     return data, params
+
+
+OTD_TABLES = ("fct_purchase_orders", "fct_receipts", "fct_desadv", "ref_suppliers", "ref_delivery_schedule", "ref_article_suppliers",
+              "ref_articles", "ref_calendars")
 
 
 @router.get("/api/performance/otd")

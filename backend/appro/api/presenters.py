@@ -489,13 +489,17 @@ def grid_out(result: MrpResult, granularity: str, supplier_names: dict[str, str]
         return {**base, "periods": [], "period_start": [], "period_end": [], "articles": []}
     dates = next(iter(result.articles.values())).dates
     cols = Columns.build(dates, result.as_of, granularity, result.params.focus_weeks, start)
+    since_iso = start.isoformat()
     return {
         **base, **cols.meta(dates),
         "articles": [{"article": article_ref(ar).model_dump(mode="json"), "series": series_out(ar, cols, GRID_SERIES),
                       "lanes": [lane_out(l, cols, since=start, transports=transports) for l in ar.lanes], "kpis": ar.kpis,
                       "suppliers": [link_out(l, supplier_names, suppliers).model_dump(mode="json") for l in ar.suppliers],
                       "proposals": [proposal_out(p, ar, supplier_names).model_dump(mode="json") for p in ar.proposals],
-                      "programs": programs_of.get(ar.article.article_id, []), "erp_snapshots": ar.erp_snapshots}
+                      "programs": programs_of.get(ar.article.article_id, []),
+                      # the table reads the snapshot of each day it shows : the whole history (one entry per day since
+                      # the point zero) stays with the article page, tab « Stock ERP »
+                      "erp_snapshots": [e for e in ar.erp_snapshots if e["date"] >= since_iso]}
                      for ar in arts],
     }
 

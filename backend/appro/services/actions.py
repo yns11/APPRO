@@ -21,12 +21,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote
 
 from fastapi import Request, Response
-from sqlalchemy import Date, DateTime, select
+from sqlalchemy import Date, DateTime, delete, select
 from sqlalchemy.orm import Session
 
 from ..data.reference import schema_of
@@ -258,12 +259,18 @@ def discard_redo(session: Session, user: str) -> int:
     return len(rows)
 
 
-def purge(session: Session) -> int:
+_purged_at = [0.0]
+
+
+def purge(session: Session, force: bool = False) -> int:
+    """Delete the actions older than the retention, with one statement, at most every ten minutes per process
+    (it ran, row by row, at every write and at every read of the journal)."""
+    now = time.monotonic()
+    if not force and now - _purged_at[0] < 600 and _purged_at[0]:
+        return 0
+    _purged_at[0] = now
     limit = utcnow() - dt.timedelta(days=RETENTION_DAYS)
-    rows = session.scalars(select(AppAction).where(AppAction.ts < limit)).all()
-    for a in rows:
-        session.delete(a)
-    return len(rows)
+    return int(session.execute(delete(AppAction).where(AppAction.ts < limit)).rowcount or 0)
 
 
 # =============================================================================
@@ -299,22 +306,64 @@ def _sig(it: dict[str, Any]) -> tuple[str, str]:
     return (it["entity"], json.dumps(it["key"], sort_keys=True))
 
 
-def _conflict(session: Session, action: AppAction, expect: str, skip: set[tuple[str, str]] = frozenset()) -> str | None:
+class _Rows:
+    """The current rows behind a set of journal items, read with **one query per kind of row** (the cells of the
+    articles concerned, the rows of a reference table) instead of one query per item."""
+
+    #: kinds whose key is made of plain texts and dates : a row absent from the batch is absent from the table
+    EXACT = ("plan_cell", "adjustment", "flag")
+
+    def __init__(self, session: Session, items: Iterable[dict[str, Any]]):
+        self.session = session
+        self.found: dict[str, dict[tuple, Any]] = {}
+        by_entity: dict[str, list[dict[str, Any]]] = {}
+        for it in items:
+            if it["entity"] != PDP_ACTIVE:
+                by_entity.setdefault(it["entity"], []).append(it["key"])
+        for entity, keys in by_entity.items():
+            spec = spec_of(entity)
+            col = "article_id" if "article_id" in spec.key else spec.key[0]
+            values = sorted({k[col] for k in keys if k.get(col) is not None}, key=str)
+            rows: dict[tuple, Any] = {}
+            for i in range(0, len(values), 400):
+                wanted = [_dec(spec.model, col, v) for v in values[i:i + 400]]
+                for r in self.session.scalars(select(spec.model).where(getattr(spec.model, col).in_(wanted))):
+                    rows[tuple(_enc(getattr(r, k)) for k in spec.key)] = r
+            self.found[entity] = rows
+
+    def snapshot(self, entity: str, key: dict[str, Any]) -> dict[str, Any] | None:
+        if entity not in self.found:
+            return snapshot(self.session, entity, key)
+        spec = spec_of(entity)
+        row = self.found[entity].get(tuple(key.get(k) for k in spec.key))
+        if row is None:
+            # a reference key may be typed (number, date) : ask the table itself before saying « absent »
+            return None if entity in self.EXACT else snapshot(self.session, entity, key)
+        return {f: _enc(getattr(row, f)) for f in spec.fields}
+
+
+def _conflict(session: Session, action: AppAction, expect: str, skip: set[tuple[str, str]] = frozenset(),
+              rows: _Rows | None = None) -> str | None:
     """« modifié depuis par X » when a touched row (not in ``skip``) is no longer in the ``expect`` state."""
     for it in action.items:
         if _sig(it) in skip:
             continue
-        if snapshot(session, it["entity"], it["key"]) != it[expect]:
+        now = rows.snapshot(it["entity"], it["key"]) if rows is not None else snapshot(session, it["entity"], it["key"])
+        if now != it[expect]:
             who = _who(session, it["entity"], it["key"])
             return f"modifié depuis par {who}" if who else "modifié depuis"
     return None
 
 
-def conflicts_for(session: Session, users: set[str]) -> dict[str, str | None]:
-    """The conflict message of every action of ``users`` (7 days), chain-aware : a row rewritten by a
+def conflicts_for(session: Session, users: set[str], only: set[str] | None = None) -> dict[str, str | None]:
+    """The conflict message of the actions of ``users`` (7 days), chain-aware : a row rewritten by a
     newer applied action of the same user is checked by that newer action only (undoing « jusqu'ici »
-    restores it first) ; same thing for the older undone actions on the redo side."""
+    restores it first) ; same thing for the older undone actions on the redo side.
+
+    ``only`` : the actions whose message is wanted (those a screen lists) ; the others are walked for the chain,
+    never read from the tables.  The rows needed are read once per kind (:class:`_Rows`)."""
     out: dict[str, str | None] = {}
+    todo: list[tuple[AppAction, str, set[tuple[str, str]]]] = []
     for user in users:
         rows = session.scalars(select(AppAction).where(AppAction.user == user, AppAction.undoable.is_(True),
                                                        AppAction.state != "discarded")
@@ -322,10 +371,18 @@ def conflicts_for(session: Session, users: set[str]) -> dict[str, str | None]:
         applied = [a for a in rows if a.state == "applied"]           # newest first : the undo order
         undone = [a for a in rows if a.state == "undone"][::-1]       # oldest first : the redo order
         for seq, expect in ((applied, "after"), (undone, "before")):
+            left = sum(1 for a in seq if only is None or a.id in only)
             seen: set[tuple[str, str]] = set()
             for a in seq:
-                out[a.id] = _conflict(session, a, expect, seen)
+                if not left:
+                    break
+                if only is None or a.id in only:
+                    todo.append((a, expect, set(seen)))
+                    left -= 1
                 seen.update(_sig(it) for it in a.items)
+    current = _Rows(session, [it for a, _expect, skip in todo for it in a.items if _sig(it) not in skip])
+    for a, expect, skip in todo:
+        out[a.id] = _conflict(session, a, expect, skip, current)
     return out
 
 
@@ -363,7 +420,7 @@ def redo_chain(session: Session, action: AppAction) -> list[AppAction]:
 
 def _get(session: Session, action_id: str) -> AppAction:
     action = session.get(AppAction, action_id)
-    if action is None:
+    if action is None or _expired(action):      # past the retention : gone for the user, whether the purge ran or not
         raise ActionError(404, "Action inconnue ou trop ancienne (les actions sont gardées 7 jours)")
     return action
 
@@ -478,8 +535,8 @@ def to_out(session: Session, action: AppAction, actor: str, is_admin: bool, conf
 
 def list_actions(session: Session, actor: str, is_admin: bool, user: str | None = None, article_id: str | None = None,
                  mine: bool = False, limit: int = 50) -> list[dict[str, Any]]:
-    purge(session)
-    q = select(AppAction).order_by(AppAction.ts.desc(), AppAction.id.desc()).limit(max(1, min(limit, 500)))
+    since = utcnow() - dt.timedelta(days=RETENTION_DAYS)       # the purge runs with the writes, not with this read
+    q = select(AppAction).where(AppAction.ts >= since).order_by(AppAction.ts.desc(), AppAction.id.desc()).limit(max(1, min(limit, 500)))
     if mine:
         q = q.where(AppAction.user == actor)
     elif user:
@@ -487,5 +544,5 @@ def list_actions(session: Session, actor: str, is_admin: bool, user: str | None 
     if article_id:
         q = q.where(AppAction.article_id == article_id)
     rows = session.scalars(q).all()
-    conflicts = conflicts_for(session, {a.user for a in rows})
+    conflicts = conflicts_for(session, {a.user for a in rows}, only={a.id for a in rows})
     return [to_out(session, a, actor, is_admin, conflicts.get(a.id)) for a in rows]

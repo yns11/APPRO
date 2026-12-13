@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -196,18 +196,28 @@ def list_transports(session: Session, start: dt.date | None = None, end: dt.date
     return list(session.scalars(q.order_by(AppTransport.date, AppTransport.time, AppTransport.transport_id)).all())
 
 
-def transports_by_order(session: Session, ds: Dataset | None = None) -> dict[str, list[str]]:
+def transports_by_order(session: Session, ds: Dataset | None = None, article_ids: Iterable[str] | None = None) -> dict[str, list[str]]:
     """``order_id → [transport ids]`` of the planned transports (the grid marks the firm order cells) ; with the
-    dataset, the firm orders of the « Messagerie » suppliers carry the mark ``Messagerie`` (no truck to announce)."""
+    dataset, the firm orders of the « Messagerie » suppliers carry the mark ``Messagerie`` (no truck to announce).
+    ``article_ids`` : the articles shown (a page of the table, one article) ; two columns are read, never the
+    trucks themselves : the cost no longer follows the number of trucks created since the first day."""
+    wanted = set(article_ids) if article_ids is not None else None
+    q = (select(AppTransportOrder.order_id, AppTransport.transport_id)
+         .join(AppTransport, AppTransport.transport_id == AppTransportOrder.transport_id)
+         .where(AppTransport.status == "planned")
+         .order_by(AppTransport.date, AppTransport.time, AppTransport.transport_id, AppTransportOrder.id))
+    if wanted is not None:
+        if not wanted:
+            return {}
+        q = q.where(AppTransportOrder.article_id.in_(sorted(wanted)))
     out: dict[str, list[str]] = {}
-    for t in list_transports(session):
-        for o in t.orders:
-            out.setdefault(o.order_id, []).append(t.transport_id)
+    for order_id, transport_id in session.execute(q):
+        out.setdefault(order_id, []).append(transport_id)
     if ds is not None:
         parcel = {sp.supplier_id for sp in ds.suppliers if mode_kind(sp.transport_mode) == "messagerie"}
         if parcel:
             for o in ds.orders:
-                if o.order_type.value == "FIRM" and o.supplier_id in parcel:
+                if o.order_type.value == "FIRM" and o.supplier_id in parcel and (wanted is None or o.article_id in wanted):
                     out.setdefault(o.order_id, []).append(PARCEL_MARK)
     return out
 

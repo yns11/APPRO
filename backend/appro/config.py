@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     static_dir: Path = Field(REPO_ROOT / "client" / "dist")
     app_title: str = Field("Ma Routine Appro – Cockpit approvisionnement")
     log_level: str = Field("INFO")
+    slow_request_ms: int = Field(2000, description="An API call longer than this is logged with its route and its number of SQL statements")
+    audit_retention_days: int = Field(400, description="Rows of the audit journal older than this are deleted at start-up (0 = keep everything)")
+    prewarm: bool = Field(True, description="After a change of the data, rebuild the dataset in the background instead of at the first request")
 
     @property
     def stock_warehouse_list(self) -> tuple[str, ...]:
